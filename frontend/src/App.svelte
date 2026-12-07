@@ -34,6 +34,7 @@
   import {
     viewFromHash,
     hashForHome,
+    hashForHistory,
     hashForCheck,
     hashForIncident,
     hashForGroup,
@@ -48,6 +49,7 @@
     SEASONAL_STORAGE_KEY,
     loadSeasonalPreferences,
     resolveSeason,
+    seasonForDate,
     saveSeasonalPreferences,
     type SeasonalPreferences,
   } from './lib/seasonalAtmosphere';
@@ -61,7 +63,7 @@
   import ConsoleIcon from './components/ConsoleIcon.svelte';
   import ConsoleShell from './components/ConsoleShell.svelte';
   import PublicStatusHero from './components/PublicStatusHero.svelte';
-  import publicLighthouseScene from './assets/lighthouse-fall.png';
+  import { sceneForSeason } from './lib/seasonalScene';
   import PublicIncidentSpotlight from './components/PublicIncidentSpotlight.svelte';
   import './public-status.css';
   import ComponentRow from './components/ComponentRow.svelte';
@@ -73,6 +75,7 @@
   import CheckDetail from './components/CheckDetail.svelte';
   import DayDetailModal from './components/DayDetailModal.svelte';
   import CollapsibleGroup from './components/CollapsibleGroup.svelte';
+  import { isStale } from './lib/freshness';
   import SectionTile from './components/SectionTile.svelte';
   import PublicMonitoringCoverage from './components/PublicMonitoringCoverage.svelte';
   import LoginModal from './components/LoginModal.svelte';
@@ -86,6 +89,7 @@
   import MaintenanceAdmin from './components/MaintenanceAdmin.svelte';
   import RegionTreeAdmin from './components/RegionTreeAdmin.svelte';
   import DataAdmin from './components/DataAdmin.svelte';
+  import StatusSymbol from './components/StatusSymbol.svelte';
   import { fetchSession, logout, type NodeMode } from './lib/admin';
 
   // One array drives the sidebar and the content switch. Admin page standard:
@@ -188,6 +192,14 @@
   // The public list follows the selected status window while the admin console
   // retains full history for incident management.
   let publicIncidents = $state<Incident[]>([]);
+  /** The server's page cap. The public history asks for the whole range up to
+   *  this, and says so if a busy range still reaches it. */
+  const PUBLIC_HISTORY_LIMIT = 1000;
+  let publicHistoryCapped = $state(false);
+  let incidentFeed = $state<'loading' | 'ready' | 'unavailable'>('loading');
+  let incidentRetrying = $state(false);
+  let publicIncidentWindow = $state<number | null>(null);
+  let publicIncidentRequest: { controller: AbortController; window: number } | undefined;
   let adminIncidents = $state<Incident[]>([]);
   // Only a global node's merge sets `groups` on the response; a regional
   // coordinator's answer never does, so these stay empty there and the two
@@ -262,6 +274,11 @@
   let seasonalPreferences = $state<SeasonalPreferences>({ ...DEFAULT_SEASONAL_PREFERENCES });
   let seasonalNow = $state(new Date());
   const selectedSeason = $derived(resolveSeason(seasonalPreferences, seasonalNow));
+  // Public visitors always see the season by date. The saved preference is an
+  // operator's choice for their own console, not what the public page shows.
+  const publicLighthouseScene = $derived(sceneForSeason(seasonForDate(seasonalNow)));
+  // Minute-resolution wall clock for freshness labels on public rows.
+  const clockMs = $derived(seasonalNow.getTime());
 
   function updateSeasonalPreferences(next: SeasonalPreferences) {
     seasonalPreferences = next;
@@ -271,9 +288,12 @@
   // Tracks whether we pushed our own entry, so the in-app Back button never
   // walks off the site when someone deep-linked straight to a subpage.
   let pushedNav = $state(false);
+  // goBack returns through history after in-app navigation and otherwise lands
+  // on the status home, so the label names whichever destination is real.
+  const backLabel = $derived(pushedNav ? 'Back' : 'All systems');
 
   function openDetail(checkId: string) {
-    history.pushState(null, '', `#/check/${encodeURIComponent(checkId)}`);
+    history.pushState(null, '', hashForCheck(checkId));
     pushedNav = true;
     view = { name: 'detail', checkId };
   }
@@ -321,10 +341,34 @@
     view = { name: 'admin', panel: 'checks', edit: { id } };
   }
 
+  let historyDestination = $state<HTMLElement>();
+  const viewingHistory = $derived(view.name === 'home' && view.section === 'history');
+
+  function focusHistory(target: HTMLElement) {
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: 'start', behavior: 'instant' });
+  }
+
+  $effect(() => {
+    if (viewingHistory && historyDestination) focusHistory(historyDestination);
+  });
+
+  function openHistory(event: MouseEvent) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (viewingHistory) {
+      if (historyDestination) focusHistory(historyDestination);
+      return;
+    }
+    history.pushState(null, '', hashForHistory());
+    view = { name: 'home', section: 'history' };
+  }
+
   function goHome() {
     history.replaceState(null, '', hashForHome());
     pushedNav = false;
     view = { name: 'home' };
+    window.scrollTo({ top: 0, behavior: 'instant' });
   }
 
   /** Switches admin area and records it in the URL, so reload and back/forward
@@ -401,10 +445,10 @@
   // bars. 30 days is the default: meaningful history without a fresh install
   // being mostly empty "no data" segments.
   const RANGES = [
-    { label: '24h', days: 1 },
-    { label: '7d', days: 7 },
-    { label: '30d', days: 30 },
-    { label: '90d', days: 90 },
+    { label: '24h', days: 1, long: 'last 24 hours' },
+    { label: '7d', days: 7, long: 'last 7 days' },
+    { label: '30d', days: 30, long: 'last 30 days' },
+    { label: '90d', days: 90, long: 'last 90 days' },
   ] as const;
   const STRIP_SEGMENTS = 90;
   const RANGE_STORAGE_KEY = 'lighthouse.status.days';
@@ -419,6 +463,10 @@
   }
 
   let days = $state(storedDays());
+  const rangeLong = $derived(RANGES.find((r) => r.days === days)?.long ?? `last ${days} days`);
+  const incidentHistory = $derived(publicIncidentWindow === days
+    ? publicIncidents
+    : publicIncidents.filter((incident) => incident.state !== 'resolved'));
 
   // Every chart the current view renders, in two requests regardless of check
   // count. The server applies the same visibility rule the status list uses,
@@ -450,8 +498,9 @@
   const statusScope = $derived(view.name === 'group' ? view.sectionName : null);
 
   async function loadStatusPage(page: number) {
-    const s = await fetchStatus(statusScope, page, STATUS_PAGE_SIZE);
-    if (statusScope !== (view.name === 'group' ? view.sectionName : null)) return;
+    const scope = statusScope;
+    const s = await fetchStatus(scope, page, STATUS_PAGE_SIZE);
+    if (statusScope !== scope) return;
     checks = s.checks;
     statusPage = s.page;
     statusTotal = s.total_checks;
@@ -522,29 +571,8 @@
   // new status and timestamp, so latency, status code, error, uptime_24h and
   // fleet health are only correct after re-reading /status. Debounced so a batch
   // of transitions costs one request, not one per check.
-  const refreshStatusSoon = debounce(async () => {
-    try {
-      const [s, a, publicInc, adminInc] = await Promise.all([
-        fetchStatus(statusScope, statusPage, STATUS_PAGE_SIZE),
-        fetchAlerts(),
-        fetchIncidents(50, Date.now() - days * 24 * 60 * 60 * 1000),
-        fetchIncidents(),
-      ]);
-      checks = s.checks;
-      statusPage = s.page;
-      statusTotal = s.total_checks;
-      statusHasMore = s.has_more;
-      alerts = a.alerts;
-      publicIncidents = publicInc.incidents;
-      adminIncidents = adminInc.incidents;
-      publicIncidentGroups = publicInc.groups ?? [];
-      adminIncidentGroups = adminInc.groups ?? [];
-      fleet = s.agents;
-      regionReportsSeen = s.region_reports_seen ?? null;
-      maintenance = s.maintenance;
-    } catch {
-      // Keep the optimistic in-memory state; a later event or reconnect retries.
-    }
+  const refreshStatusSoon = debounce(() => {
+    void refreshStatusData();
   }, 600);
 
   // Per-check chart refresh, coalesced: several transitions on the same check in
@@ -556,52 +584,68 @@
   // alerts, incidents and every visible chart is the only way to guarantee the
   // page isn't left stale. Reuses the initial load path without the spinner.
   async function resync() {
-    try {
-      const [s, a, publicInc, adminInc] = await Promise.all([
-        fetchStatus(statusScope, statusPage, STATUS_PAGE_SIZE),
-        fetchAlerts(),
-        fetchIncidents(50, Date.now() - days * 24 * 60 * 60 * 1000),
-        fetchIncidents(),
-      ]);
-      checks = s.checks;
-      statusPage = s.page;
-      statusTotal = s.total_checks;
-      statusHasMore = s.has_more;
-      alerts = a.alerts;
-      publicIncidents = publicInc.incidents;
-      adminIncidents = adminInc.incidents;
-      publicIncidentGroups = publicInc.groups ?? [];
-      adminIncidentGroups = adminInc.groups ?? [];
-      fleet = s.agents;
-      regionReportsSeen = s.region_reports_seen ?? null;
-      maintenance = s.maintenance;
-      sectionRollups = s.sections;
-      await loadCharts(days, chartScope);
-    } catch {
-      // A failed resync leaves the last-known state; the next reconnect retries.
+    await refreshStatusData();
+    void loadCharts(days, chartScope).catch(() => { /* Keep the last known charts. */ });
+  }
+
+  function refreshOperatorFeeds() {
+    void fetchAlerts().then((response) => (alerts = response.alerts)).catch(() => {});
+    void fetchIncidents().then((response) => {
+      adminIncidents = response.incidents;
+      adminIncidentGroups = response.groups ?? [];
+    }).catch(() => {});
+  }
+
+  async function refreshStatusData() {
+    refreshOperatorFeeds();
+    void loadPublicIncidents(days);
+    if (!loading) {
+      await loadStatusPage(statusPage).then(() => (error = null)).catch(() => {
+        // Keep the last known service observations during a background failure.
+      });
     }
   }
 
-  // The selected window bounds resolved incidents as well as the charts; open
-  // incidents remain present because the server deliberately does not apply the
-  // bound to them. The admin list is always fetched without this parameter.
+  // The window bounds resolved incidents, not open ones. Keep the last known
+  // list on failure, and never let an older request overwrite a new window.
   async function loadPublicIncidents(window: number) {
-    const since = Date.now() - window * 24 * 60 * 60 * 1000;
-    const fetched = await fetchIncidents(50, since);
-    // A slower response for a previously selected range must not overwrite the
-    // list for the range now visible on screen.
-    if (days === window) {
+    if (publicIncidentRequest?.window === window && !publicIncidentRequest.controller.signal.aborted) return;
+    publicIncidentRequest?.controller.abort();
+    const controller = new AbortController();
+    const request = { controller, window };
+    publicIncidentRequest = request;
+    if (incidentFeed !== 'unavailable' && publicIncidentWindow !== window) incidentFeed = 'loading';
+    try {
+      const since = Date.now() - window * 24 * 60 * 60 * 1000;
+      const fetched = await fetchIncidents(PUBLIC_HISTORY_LIMIT, since, AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]));
+      if (publicIncidentRequest !== request || days !== window) return;
       publicIncidents = fetched.incidents;
+      publicHistoryCapped = fetched.incidents.length >= PUBLIC_HISTORY_LIMIT;
       publicIncidentGroups = fetched.groups ?? [];
+      publicIncidentWindow = window;
+      incidentFeed = 'ready';
+    } catch {
+      if (publicIncidentRequest === request && days === window && !controller.signal.aborted) incidentFeed = 'unavailable';
+    } finally {
+      if (publicIncidentRequest === request) {
+        publicIncidentRequest = undefined;
+        incidentRetrying = false;
+      }
     }
+  }
+
+  function retryPublicIncidents() {
+    if (incidentRetrying) return;
+    incidentRetrying = true;
+    publicIncidentRequest?.controller.abort();
+    void loadPublicIncidents(days);
   }
 
   function setDays(next: number) {
     if (next === days) return;
     days = next;
-    void loadPublicIncidents(next).catch(() => {
-      // Keep the last known public list if its refetch fails.
-    });
+    incidentRetrying = false;
+    void loadPublicIncidents(next);
     try {
       localStorage.setItem(RANGE_STORAGE_KEY, String(next));
     } catch {}
@@ -670,20 +714,33 @@
   const groupRollupBanner = $derived.by(() => {
     const rollup = groupPage?.rollup;
     if (!rollup) return null;
+    // Paused members are excluded from health, so the claim names how many
+    // monitors actually back it.
+    const active = rollup.checks - (rollup.paused ?? 0);
+    const scope = rollup.paused
+      ? `${active} active, ${rollup.paused} paused`
+      : `${rollup.checks} ${rollup.checks === 1 ? 'monitor' : 'monitors'}`;
     // A section whose members are all paused has no live health to assert.
     if (rollup.paused && rollup.paused === rollup.checks) {
-      return { ...rollup, tone: 'unknown', label: 'Monitoring paused' };
+      return { ...rollup, scope: `${rollup.checks} ${rollup.checks === 1 ? 'monitor' : 'monitors'}`, tone: 'unknown', label: 'Monitoring paused' };
+    }
+    // The rollup can't see freshness; this page shows every member, so when
+    // all the active ones have gone quiet their status is only last known.
+    const members = groupPage?.checks ?? [];
+    const activeMembers = members.filter((check) => check.enabled !== false);
+    if (activeMembers.length > 0 && activeMembers.length >= active && activeMembers.every((check) => isStale(check, clockMs))) {
+      return { ...rollup, scope, tone: 'stale', label: 'Not reporting' };
     }
     const tone = rollup.status === 'up' ? 'operational' : rollup.status === 'down' ? 'outage' : rollup.status === 'degraded' ? 'degraded' : 'unknown';
     const label =
       rollup.status === 'up'
-        ? 'All monitors operational'
+        ? rollup.paused ? 'All active monitors operational' : 'All monitors operational'
         : rollup.status === 'down'
           ? 'Section outage'
           : rollup.status === 'degraded'
             ? 'Degraded section performance'
             : 'Section status unknown';
-    return { ...rollup, tone, label };
+    return { ...rollup, scope, tone, label };
   });
 
   // Everything without a group is listed loose, so a check can never be hidden
@@ -701,7 +758,7 @@
   const activePublicIncidents = $derived(
     publicIncidents.filter((incident) => incident.state !== 'resolved').sort((a, b) => b.started_at - a.started_at),
   );
-  const leadPublicIncident = $derived(activePublicIncidents[0] ?? null);
+  const [leadPublicIncident, ...otherPublicIncidents] = $derived(activePublicIncidents);
   // No live region means the global tier cannot infer service health from an
   // empty result set, regardless of how healthy its own WebSocket connection is.
   const waitingForRegions = $derived(
@@ -722,37 +779,32 @@
       });
   });
 
+  // A monitor page opened from a group page (or a bookmark made there) finds
+  // only that group's monitors in the list. Fetch the full list once per
+  // monitor so its name and status appear; one attempt, so an id that really
+  // doesn't exist can't loop.
+  let detailFillFor: string | null = null;
+  $effect(() => {
+    if (view.name !== 'detail') { detailFillFor = null; return; }
+    const id = view.checkId;
+    if (loading || detailFillFor === id || checks.some((c) => c.check_id === id)) return;
+    detailFillFor = id;
+    void loadStatusPage(0).catch(() => {
+      // The detail page has its own retry; the name just stays generic.
+    });
+  });
+
   async function load() {
     loading = true;
     error = null;
+    refreshOperatorFeeds();
+    void loadPublicIncidents(days);
+    void fetchPublicSections().then((response) => (sections = response)).catch(() => {});
+    void fetchHomepageSpacers().then((response) => (homepageSpacers = response)).catch(() => {});
     try {
-      const [s, a, publicInc, adminInc, sec, spacers] = await Promise.all([
-        fetchStatus(statusScope, statusPage, STATUS_PAGE_SIZE),
-        fetchAlerts(),
-        fetchIncidents(50, Date.now() - days * 24 * 60 * 60 * 1000),
-        fetchIncidents(),
-        fetchPublicSections(),
-        fetchHomepageSpacers(),
-      ]);
-      checks = s.checks;
-      statusPage = s.page;
-      statusTotal = s.total_checks;
-      statusHasMore = s.has_more;
-      alerts = a.alerts;
-      publicIncidents = publicInc.incidents;
-      adminIncidents = adminInc.incidents;
-      publicIncidentGroups = publicInc.groups ?? [];
-      adminIncidentGroups = adminInc.groups ?? [];
-      fleet = s.agents;
-      regionReportsSeen = s.region_reports_seen ?? null;
-      maintenance = s.maintenance;
-      sections = sec;
-      homepageSpacers = spacers;
-      sectionRollups = s.sections;
-      // Charts are not awaited here. They are driven by `chartScope`/`days`,
-      // and that request runs in parallel with this one rather than after it.
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      await loadStatusPage(statusPage);
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause);
     } finally {
       loading = false;
     }
@@ -848,12 +900,35 @@
       window.removeEventListener('storage', syncFromStorage);
       document.removeEventListener('visibilitychange', refreshDate);
       conn.close();
+      publicIncidentRequest?.controller.abort();
       window.removeEventListener('popstate', onPop);
       refreshStatusSoon.cancel();
       refreshCheckChartsSoon.cancelAll();
     };
   });
 </script>
+
+{#snippet stripCue()}
+  <!-- Says the strips are controls before anyone stumbles on it, in the words
+       of the input this device has. Screen readers get the strip group's own
+       description instead, so this stays out of the accessibility tree. -->
+  <p class="public-strip-cue" aria-hidden="true">
+    <!-- A fine pointer usually comes with a keyboard, so its wording also
+         names the keyboard path. -->
+    <span class="cue-pointer">Hover a bar to see that window, or <kbd>Tab</kbd> to the strip and use <kbd>←</kbd> <kbd>→</kbd>. Click or press <kbd>Enter</kbd> for details.</span>
+    <span class="cue-touch">Tap a bar for details, or press and slide to browse.</span>
+  </p>
+{/snippet}
+
+{#snippet rangeSwitch(label: string)}
+  <div class="range-switch" role="group" aria-label={label}>
+    {#each RANGES as r (r.days)}
+      <button class="range-btn" class:active={days === r.days} aria-pressed={days === r.days} onclick={() => setDays(r.days)}>
+        {r.label}
+      </button>
+    {/each}
+  </div>
+{/snippet}
 
 <div class="app" class:wide={view.name === 'admin'} class:admin-app={view.name === 'admin'} class:public-app={view.name !== 'admin'}>
   <div
@@ -878,14 +953,11 @@
         <div class="public-brand-text"><h1>Lightkeeper</h1><p class="subtitle">Service status</p></div>
       </div>
       <nav class="public-nav" aria-label="Public pages">
-        <button class:active={view.name === 'home'} onclick={goHome}>Status</button>
-        <button onclick={() => {
-          if (view.name !== 'home') goHome();
-          else document.getElementById('public-incidents')?.scrollIntoView({ behavior: 'smooth' });
-        }}>History</button>
-        <span class="public-live" role="status" title={wsStatus === 'open' ? 'Live updates connected' : wsStatus === 'connecting' ? 'Connecting to live updates' : 'Live updates disconnected'}>
+        <button class:active={view.name === 'home' && !viewingHistory} onclick={goHome}>Status</button>
+        <a href={hashForHistory()} class:active={viewingHistory} aria-current={viewingHistory ? 'location' : undefined} onclick={openHistory}>History</a>
+        <span class="public-live" role="status">
           <span class="public-live-dot" class:connected={wsStatus === 'open'} class:connecting={wsStatus === 'connecting'} aria-hidden="true"></span>
-          <span class="public-live-label">{wsStatus === 'open' ? 'Live' : wsStatus === 'connecting' ? 'Connecting' : 'Offline'}</span>
+          <span class="public-live-label">{wsStatus === 'open' ? 'Live updates' : wsStatus === 'connecting' ? 'Connecting…' : 'Updates paused'}</span>
         </span>
         <button class="public-admin" onclick={() => (authenticated ? openAdmin() : (adminView = 'login'))}>Admin</button>
       </nav>
@@ -1007,16 +1079,9 @@
             </div>
         {/if}
     </ConsoleShell>
-  {:else if loading}
-    <div class="notice">Loading…</div>
-  {:else if error}
-    <div class="notice error">
-      Failed to load data: {error}
-      <div style="margin-top:0.5rem"><button class="link" onclick={load}>Retry</button></div>
-    </div>
   {:else if view.name === 'incident'}
     {@const id = view.incidentId}
-    <div class="public-status-detail"><IncidentPage incidentId={id} {checks} onBack={goBack} /></div>
+    <div class="public-status-detail"><IncidentPage incidentId={id} {checks} onBack={goBack} {backLabel} /></div>
   {:else if view.name === 'detail'}
     <!-- Bound once: the narrowing on `view` doesn't survive into the callback below. -->
     {@const id = view.checkId}
@@ -1025,21 +1090,30 @@
       check={checks.find((c) => c.check_id === id)}
       refreshKey={detailRefresh}
       onback={goBack}
+      {backLabel}
+      now={clockMs}
     /></div>
+  {:else if loading}
+    <div class="notice" role="status">Loading service status…</div>
+  {:else if error}
+    <div class="public-feed-notice public-history-destination" tabindex="-1" bind:this={historyDestination}>
+      <p role="status">Service status couldn’t be loaded.</p>
+      <button class="btn" onclick={load}>Retry service status</button>
+    </div>
   {:else if view.name === 'group' && groupPage}
     <!-- Like the main status hero, the group leads with the service identity
          and a calm state banner against the lighthouse scene. -->
     <div class="public-group-intro">
-      <button class="link public-group-back" onclick={goBack}>← Back to status</button>
+      <button class="link public-group-back" onclick={goBack}><span aria-hidden="true">←</span> {backLabel}</button>
       <div class="public-state-banner {groupRollupBanner?.tone ?? 'unknown'}" role="status">
         <span class="public-state-symbol" aria-hidden="true">
-          {#if groupRollupBanner?.status === 'up'}✓{:else if groupRollupBanner?.status === 'unknown' || !groupRollupBanner}?{:else}!{/if}
+          <StatusSymbol kind={groupRollupBanner?.tone === 'operational' ? 'ok' : groupRollupBanner?.tone === 'outage' || groupRollupBanner?.tone === 'degraded' ? 'alert' : 'unknown'} />
         </span>
         <div class="public-state-copy">
           <div class="public-state-heading"><h1>{groupPage.name}</h1></div>
           {#if groupRollupBanner}
             <p>
-              {groupRollupBanner.label} · {groupRollupBanner.checks} {groupRollupBanner.checks === 1 ? 'monitor' : 'monitors'}
+              {groupRollupBanner.label} · {groupRollupBanner.scope}
               {#if groupRollupBanner.down > 0} · {groupRollupBanner.down} down{/if}
               {#if groupRollupBanner.degraded > 0} · {groupRollupBanner.degraded} degraded{/if}
             </p>
@@ -1052,25 +1126,20 @@
     <section class="section public-group-services">
       <div class="section-bar">
         <h2 class="section-title">Services</h2>
-        <div class="range-switch" role="group" aria-label="chart window">
-          {#each RANGES as r (r.days)}
-            <button class="range-btn" class:active={days === r.days} onclick={() => setDays(r.days)}>
-              {r.label}
-            </button>
-          {/each}
-        </div>
+        {@render rangeSwitch('Uptime history range')}
       </div>
+      {@render stripCue()}
       {#if groupPage.checks.length}
         <div class="components public-services">
           {#each groupPage.checks as c (c.check_id)}
             <ComponentRow
-              compact
               check={c}
               uptime={uptime[c.check_id]}
               sparkline={sparkline[c.check_id] ?? null}
               incident={openIncidentForCheck(publicIncidents, c.check_id)}
               onselect={openDetail}
               onbarclick={(id, b) => (dayModal = { checkId: id, bucket: b })}
+              now={clockMs}
             />
           {/each}
         </div>
@@ -1090,15 +1159,12 @@
        {/if}
      </section>
    {:else}
-     <PublicStatusHero {checks} incidents={publicIncidents} sections={sectionRollups} {waitingForRegions} />
+     <PublicStatusHero {checks} incidents={publicIncidents} sections={sectionRollups} {waitingForRegions} {incidentFeed} scene={publicLighthouseScene} now={clockMs} />
      {#if waitingForRegions}
-       <section class="public-awaiting-card" id="public-incidents" aria-label="Waiting for monitoring deployment">
+       <section class="public-awaiting-card public-history-destination" id="public-incidents" aria-label="Waiting for monitoring deployment" tabindex="-1" bind:this={historyDestination}>
          <div class="public-awaiting-heading">
-           <span class="public-awaiting-mark" aria-hidden="true">◇</span>
-           <div>
-             <span class="public-awaiting-kicker">Deployment in progress</span>
-             <h2>Global is ready. Monitoring is waiting for its regions.</h2>
-           </div>
+           <span class="public-awaiting-mark" aria-hidden="true"><StatusSymbol kind="deploy" /></span>
+           <h2>Global is ready. Monitoring is waiting for its regions.</h2>
          </div>
          <p>Connect a regional coordinator and enroll agents to start publishing service health.
            No probe results or incident history are available yet.</p>
@@ -1111,11 +1177,18 @@
          </button>
        </section>
      {:else}
+     {#if incidentFeed === 'unavailable'}
+       <div class="public-feed-notice">
+         <p role="status">
+           {#if incidentRetrying}Retrying the incident feed…
+           {:else if publicIncidents.length}The incident feed couldn’t be refreshed. Showing last known incidents.
+           {:else}Published incidents couldn’t be loaded.{/if}
+         </p>
+         <button class="btn" disabled={incidentRetrying} onclick={retryPublicIncidents}>Retry incident feed</button>
+       </div>
+     {/if}
      {#if leadPublicIncident}
-       <PublicIncidentSpotlight incident={leadPublicIncident} {checks} onOpen={openIncident} />
-       {#if activePublicIncidents.length > 1}
-         <p class="public-muted">{activePublicIncidents.length - 1} additional active {activePublicIncidents.length === 2 ? 'incident' : 'incidents'} listed in incident history below.</p>
-       {/if}
+       <PublicIncidentSpotlight incident={leadPublicIncident} otherIncidents={otherPublicIncidents} {checks} onOpen={openIncident} />
      {/if}
 
     {#if maintenance.length}
@@ -1133,18 +1206,9 @@
     <section class="section">
       <div class="section-bar">
         <h2 class="section-title">Services</h2>
-        <div class="range-switch" role="group" aria-label="chart window">
-          {#each RANGES as r (r.days)}
-            <button
-              class="range-btn"
-              class:active={days === r.days}
-              onclick={() => setDays(r.days)}
-            >
-              {r.label}
-            </button>
-          {/each}
-        </div>
+        {@render rangeSwitch('Uptime and incident history range')}
       </div>
+      {@render stripCue()}
       <div class="components public-services">
         {#each serviceItems as item (item.key)}
           {#if item.kind === 'spacer'}
@@ -1152,13 +1216,13 @@
           {:else if item.block.kind === 'check'}
             {@const c = item.block.check}
             <ComponentRow
-              compact
               check={c}
               uptime={uptime[c.check_id]}
               sparkline={sparkline[c.check_id] ?? null}
               incident={openIncidentForCheck(publicIncidents, c.check_id)}
               onselect={openDetail}
               onbarclick={(id, b) => (dayModal = { checkId: id, bucket: b })}
+              now={clockMs}
             />
           {:else if item.block.group.display === 'page'}
             {@const g = item.block.group}
@@ -1174,18 +1238,20 @@
               name={g.name}
               status={worstStatus(g.checks)}
               paused={g.checks.length > 0 && g.checks.every((check) => check.enabled === false)}
+              quiet={g.checks.some((check) => check.enabled !== false)
+                && g.checks.every((check) => check.enabled === false || isStale(check, clockMs))}
               count={g.checks.length}
               collapsed={g.collapsed}
             >
               {#each g.checks as c (c.check_id)}
                 <ComponentRow
-                  compact
                   check={c}
                   uptime={uptime[c.check_id]}
                   sparkline={sparkline[c.check_id] ?? null}
                   incident={openIncidentForCheck(publicIncidents, c.check_id)}
                   onselect={openDetail}
                   onbarclick={(id, b) => (dayModal = { checkId: id, bucket: b })}
+                  now={clockMs}
                 />
               {/each}
             </CollapsibleGroup>
@@ -1201,12 +1267,24 @@
        {/if}
       </section>
 
-      <section class="section" id="public-incidents" aria-label="Incident history">
-        <div class="section-bar"><h2 class="section-title">Recent incidents</h2></div>
-        {#if publicIncidents.length === 0}
-          <div class="public-incidents-empty"><span class="empty-mark" aria-hidden="true">✓</span><span>No incidents recorded in the current history window.</span></div>
+      <section class="section public-history-destination" id="public-incidents" aria-label="Incident history" tabindex="-1" bind:this={historyDestination}>
+        <div class="section-bar public-incidents-bar">
+          <h2 class="section-title">Recent incidents</h2>
+          <p class="public-range-note">Resolved in the {rangeLong}. Open incidents always appear.</p>
+        </div>
+        {#if incidentFeed === 'loading'}
+          <p class="public-muted" role="status">Loading incident history…</p>
+        {:else if incidentFeed === 'unavailable' && publicIncidentWindow !== days}
+          <p class="public-muted">Incident history for this range is unavailable.</p>
+        {:else if incidentHistory.length === 0 && incidentFeed === 'ready'}
+          <div class="public-incidents-empty"><span class="empty-mark"><StatusSymbol kind="ok" /></span><span>No incidents in the {rangeLong}.</span></div>
+        {:else if incidentHistory.length}
+          {#if publicHistoryCapped && publicIncidentWindow === days}
+            <p class="public-history-cap">Showing the newest {PUBLIC_HISTORY_LIMIT} incidents in this range.</p>
+          {/if}
+          <PastIncidents incidents={incidentHistory} groups={publicIncidentGroups} {checks} onOpen={openIncident} />
         {:else}
-          <PastIncidents incidents={publicIncidents} groups={publicIncidentGroups} {checks} onOpen={openIncident} />
+          <p class="public-muted">Incident history is unavailable.</p>
         {/if}
       </section>
 

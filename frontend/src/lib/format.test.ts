@@ -73,6 +73,11 @@ describe('barColor', () => {
   it('is nodata for a null-uptime day', () => {
     expect(barColor({ uptime: null })).toBe('nodata');
   });
+  it('is grey for a window with no probes even when a last known state fills it', () => {
+    expect(barColor({ uptime: 1, total: 0 })).toBe('nodata');
+    expect(barColor({ uptime: 0, total: 0 })).toBe('nodata');
+    expect(barColor({ uptime: 1, total: 12 })).toBe('up');
+  });
   it('is up only for a full day', () => {
     expect(barColor({ uptime: 1 })).toBe('up');
     expect(barColor({ uptime: 0.9999 })).toBe('up');

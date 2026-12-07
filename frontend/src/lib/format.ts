@@ -54,8 +54,13 @@ export function worstStatus(checks: Pick<Check, 'status' | 'enabled'>[]): Status
 // outage — it matches the wording `dayStatusText` already used.
 export type BarKind = 'up' | 'degraded' | 'down' | 'nodata';
 
-export function barColor(bucket: Pick<UptimeBucket, 'uptime'>): BarKind {
+export function barColor(bucket: Pick<UptimeBucket, 'uptime'> & { total?: number }): BarKind {
   if (bucket.uptime == null) return 'nodata';
+  // The server derives `uptime` from state spans, which carry the last known
+  // state across a window with no probes in it. A bar coloured by that would
+  // claim a result nobody observed, so an empty window is grey, as the tooltip
+  // ('No data') already says.
+  if (bucket.total === 0) return 'nodata';
   if (bucket.uptime >= 0.9999) return 'up';
   return bucket.uptime > 0 ? 'degraded' : 'down';
 }

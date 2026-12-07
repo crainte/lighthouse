@@ -7,7 +7,7 @@
 export type FleetTab = 'overview' | 'agents' | 'access';
 
 export type View<Panel extends string> =
-  | { name: 'home' }
+  | { name: 'home'; section?: 'history' }
   | { name: 'detail'; checkId: string }
   // The public permalink for one incident, which is what the status page and
   // any notification link to.
@@ -35,6 +35,7 @@ export function viewFromHash<Panel extends string>(
   panelIds: readonly Panel[],
   defaultPanel: Panel,
 ): View<Panel> {
+  if (hash === hashForHistory()) return { name: 'home', section: 'history' };
   // #/admin/checks/<id> — or /new — is the editor page for one check. "new"
   // is therefore a reserved id: no check ever has the literal id "new", since
   // ids are server-minted UUIDs. Accepted rather than paid for with a query
@@ -89,6 +90,7 @@ export function viewFromHash<Panel extends string>(
 }
 
 export const hashForHome = () => '#/';
+export const hashForHistory = () => '#public-incidents';
 export const hashForCheck = (id: string) => `#/check/${encodeURIComponent(id)}`;
 export const hashForIncident = (id: string) => `#/incident/${encodeURIComponent(id)}`;
 export const hashForGroup = (name: string) => `#/group/${encodeURIComponent(name)}`;

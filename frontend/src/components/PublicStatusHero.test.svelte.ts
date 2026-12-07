@@ -30,7 +30,7 @@ describe('public status lighthouse hero', () => {
     const region = screen.getByRole('region', { name: 'Current service status' });
     expect(region).toHaveAttribute('data-health', 'operational');
     expect(region).toHaveTextContent('All systems operational');
-    expect(region).toHaveTextContent('Latest monitor observation');
+    expect(region).toHaveTextContent('Newest observation among monitors shown:');
   });
 
   it('does not use a disabled monitor as the latest service observation', () => {
@@ -43,8 +43,27 @@ describe('public status lighthouse hero', () => {
       incidents: [],
     } });
     const region = screen.getByRole('region', { name: 'Current service status' });
-    expect(region).toHaveTextContent('Latest monitor observation 5m ago');
+    expect(region).toHaveTextContent('Newest observation among monitors shown: 5m ago');
     expect(region).not.toHaveTextContent('just now');
+  });
+
+  it('does not claim all-clear when the incident feed is unavailable', () => {
+    render(PublicStatusHero, { props: { checks: [check('dns', 'up')], incidents: [], incidentFeed: 'unavailable' } });
+    const region = screen.getByRole('region', { name: 'Current service status' });
+    expect(region).toHaveTextContent('Monitors look normal');
+    expect(region).toHaveTextContent('an ongoing incident can’t be ruled out');
+    expect(region).not.toHaveTextContent(/no active incidents|all systems operational/i);
+    // Neutral, never the green operational treatment.
+    expect(region).toHaveAttribute('data-health', 'unconfirmed');
+    expect(region.querySelector('.public-state-banner')).not.toHaveClass('operational');
+  });
+
+  it('keeps the operational treatment while incidents are still loading', () => {
+    render(PublicStatusHero, { props: { checks: [check('dns', 'up')], incidents: [], incidentFeed: 'loading' } });
+    const region = screen.getByRole('region', { name: 'Current service status' });
+    expect(region).toHaveTextContent('Monitors reporting normal operation');
+    expect(region).toHaveTextContent('Checking for published incidents.');
+    expect(region).toHaveAttribute('data-health', 'operational');
   });
 
   it('changes to an incident treatment when the public API reports one', () => {
@@ -52,8 +71,9 @@ describe('public status lighthouse hero', () => {
     const region = screen.getByRole('region', { name: 'Current service status' });
     expect(region).toHaveClass('storm');
     expect(region).toHaveAttribute('data-health', 'incident');
-    expect(region).toHaveTextContent('DNS service disruption');
-    expect(region).toHaveTextContent('investigating');
+    expect(region).toHaveClass('has-incident');
+    expect(region).toHaveTextContent('Active incident');
+    expect(region).not.toHaveTextContent(incident.title);
   });
 
   it('never reports healthy when a paged section is down or observations are unknown', () => {

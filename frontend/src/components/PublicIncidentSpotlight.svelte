@@ -1,13 +1,18 @@
 <script lang="ts">
   import { fetchIncident, type Incident } from '../lib/api';
   import { formatRelativeTime } from '../lib/format';
+  import { hashForIncident } from '../lib/router';
+  import { checkNameMap, publicCheckLabel } from '../lib/incident';
+  import { incidentStateLabel } from '../lib/publicStatus';
 
   let {
     incident,
+    otherIncidents = [],
     checks,
     onOpen,
   }: {
     incident: Incident;
+    otherIncidents?: Incident[];
     checks: { check_id: string; name: string }[];
     onOpen: (id: string) => void;
   } = $props();
@@ -31,57 +36,64 @@
     return () => { cancelled = true; };
   });
 
-  const messages = $derived([...(detail?.updates ?? [])].reverse());
-  const affected = $derived(incident.checks.map((entry) =>
-    checks.find((check) => check.check_id === entry.check_id)?.name ?? entry.check_id,
-  ));
+  const latest = $derived(detail?.updates?.at(-1));
+
+  function followIncident(event: MouseEvent, id: string) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    onOpen(id);
+  }
+  const names = $derived(checkNameMap(checks));
 </script>
 
 <section class="public-incident-panel" aria-label="Active incident updates">
-  <div class="public-incident-head">
-    <div>
-      <span class="public-eyebrow">Incident updates</span>
-      <h2>{incident.title}</h2>
-      <p>Started {formatRelativeTime(incident.started_at)} · <span class="public-incident-state">{incident.state}</span></p>
-    </div>
-    <button class="public-text-link" onclick={() => onOpen(incident.id)}>Full incident →</button>
-  </div>
+  <header class="public-incident-head">
+    <h2 dir="auto">{incident.title}</h2>
+    <p>Started {formatRelativeTime(incident.started_at)} · <span class="public-incident-state">{incidentStateLabel(incident.state)}</span></p>
+  </header>
 
-  {#if affected.length}
+  {#if incident.checks.length}
     <div class="public-affected">
       <strong>Affected monitors</strong>
-      <div>{#each affected as name, i (i)}<span>{name}</span>{/each}</div>
+      <div>{#each incident.checks as check (check.check_id)}<span dir="auto">{publicCheckLabel(names, check.check_id)}</span>{/each}</div>
     </div>
   {:else}
     <p class="public-muted">Affected monitors have not been specified for this incident.</p>
   {/if}
 
-  {#if loading}
-    <p class="public-muted">Loading published updates…</p>
-  {:else if error}
-    <p class="public-muted">Incident updates are temporarily unavailable. Open the incident to retry.</p>
-  {:else if messages.length === 0}
-    <p class="public-muted">No incident updates have been published yet. The current state is {incident.state}.</p>
-  {:else}
-    <ol class="public-incident-timeline">
-      {#each messages.slice(0, 4) as update (update.id)}
-        <li>
-          <span class="public-timeline-dot" class:resolved={update.state === 'resolved'} aria-hidden="true"></span>
-          <div class="public-timeline-body">
-            <div class="public-timeline-title">
-              <strong>{update.state}</strong>
-              <time datetime={new Date(update.created_at).toISOString()}>{formatRelativeTime(update.created_at)}</time>
-            </div>
-            {#if update.body}
-              <p>{update.body}</p>
-            {:else}
-              <p class="public-muted">Automatic state change</p>
-            {/if}
-            {#if update.author === null}<small>Automatic update</small>{/if}
-          </div>
-        </li>
-      {/each}
-    </ol>
-    {#if messages.length > 4}<button class="public-text-link" onclick={() => onOpen(incident.id)}>See all {messages.length} updates →</button>{/if}
+  <div class="public-incident-update">
+    <div class="public-update-heading">
+      <h3>Latest update</h3>
+      {#if latest}
+        <time datetime={new Date(latest.created_at).toISOString()}>{formatRelativeTime(latest.created_at)}</time>
+      {/if}
+    </div>
+    {#if loading}
+      <p>Loading published updates…</p>
+    {:else if error}
+      <p>Incident updates are temporarily unavailable. Open the incident to retry.</p>
+    {:else if !latest}
+      <p>No incident updates have been published yet.</p>
+    {:else}
+      <p class="public-update-body" dir="auto">{latest.body || 'Automatic state change'}</p>
+      {#if latest.author === null && latest.body}<small>Automatic update</small>{/if}
+    {/if}
+    <a class="public-text-link" href={hashForIncident(incident.id)} onclick={(event) => followIncident(event, incident.id)}>
+      Full incident <span aria-hidden="true">→</span>
+    </a>
+  </div>
+
+  {#if otherIncidents.length}
+    <div class="public-other-incidents">
+      <h3>Other active incidents</h3>
+      <ul>
+        {#each otherIncidents as other (other.id)}
+          <li>
+            <a class="public-text-link" href={hashForIncident(other.id)} onclick={(event) => followIncident(event, other.id)}>{other.title}</a>
+            <span class="public-incident-state">{incidentStateLabel(other.state)}</span>
+          </li>
+        {/each}
+      </ul>
+    </div>
   {/if}
 </section>

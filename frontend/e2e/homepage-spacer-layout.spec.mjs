@@ -104,7 +104,7 @@ test('an all-paused page section reports Paused rather than Operational or Unkno
   const tile = page.locator('.group.tile').filter({ hasText: 'Network' });
   await expect(tile).toContainText('Paused');
   await expect(tile).not.toContainText('Unknown');
-  await expect(tile).toContainText('2 checks');
+  await expect(tile).toContainText('2 monitors');
   await page.locator('.public-services').screenshot({ path: testInfo.outputPath('paused-section-tile.png') });
 });
 

@@ -266,8 +266,8 @@ export interface LatencySparklineResponse {
   agents: AgentBand[];
 }
 
-async function getJson<T>(url: string): Promise<T> {
-  const res = await fetch(url);
+async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, signal ? { signal } : undefined);
   if (!res.ok) throw new Error(`${url} -> ${res.status} ${res.statusText}`);
   return res.json();
 }
@@ -400,10 +400,10 @@ export interface IncidentsResponse {
   groups?: IncidentGroup[];
 }
 
-export function fetchIncidents(limit = 50, since?: number): Promise<IncidentsResponse> {
+export function fetchIncidents(limit = 50, since?: number, signal?: AbortSignal): Promise<IncidentsResponse> {
   let url = `/api/v1/incidents?limit=${limit}`;
   if (since !== undefined) url += `&since=${since}`;
-  return getJson<IncidentsResponse>(url);
+  return getJson<IncidentsResponse>(url, signal);
 }
 
 /** One incident with its full update timeline. Public, like the list. */

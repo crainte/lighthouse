@@ -2,9 +2,10 @@
   import { fetchIncident } from '../lib/api';
   import type { Incident } from '../lib/api';
   import { formatDuration } from '../lib/format';
+  import { incidentStateLabel } from '../lib/publicStatus';
   import {
     affectSourceNote,
-    checkLabel,
+    publicCheckLabel,
     checkNameMap,
     formatAbsolute,
     incidentStateColor,
@@ -14,31 +15,37 @@
     incidentId,
     checks,
     onBack,
+    backLabel = 'All systems',
   }: {
     incidentId: string;
     /** For resolving a check's mutable name from the id each `IncidentCheck`
      *  and `origin_check` carries. */
     checks: { check_id: string; name: string }[];
     onBack: () => void;
+    /** Names where onBack actually lands: history, or the status home. */
+    backLabel?: string;
   } = $props();
 
   const names = $derived(checkNameMap(checks));
 
   let incident = $state<Incident | null>(null);
   let loading = $state(true);
-  let error = $state<string | null>(null);
+  let failed = $state(false);
+  let retry = $state(0);
 
   $effect(() => {
     const id = incidentId;
+    void retry;
     let cancelled = false;
     loading = true;
-    error = null;
+    failed = false;
+    incident = null;
     fetchIncident(id)
       .then((r) => {
         if (!cancelled) incident = r.incident;
       })
-      .catch((e: unknown) => {
-        if (!cancelled) error = e instanceof Error ? e.message : String(e);
+      .catch(() => {
+        if (!cancelled) failed = true;
       })
       .finally(() => {
         if (!cancelled) loading = false;
@@ -53,27 +60,28 @@
   const timeline = $derived([...(incident?.updates ?? [])].reverse());
 </script>
 
-<button class="link back" onclick={onBack}>← All systems</button>
+<button class="link back" onclick={onBack}><span aria-hidden="true">←</span> {backLabel}</button>
 
 {#if loading}
-  <div class="notice">Loading…</div>
-{:else if error || !incident}
-  <div class="notice">Incident not found.</div>
+  <div class="notice" role="status">Loading incident…</div>
+{:else if failed || !incident}
+  <div class="public-feed-notice">
+    <p role="status">This incident couldn’t be loaded. It may no longer be available.</p>
+    <button class="btn" onclick={() => (retry += 1)}>Retry incident</button>
+  </div>
 {:else}
-  <article class="inc">
-    <!-- A coloured rule keyed to the state, so the outcome registers before the
-         text is read. -->
-    <div class="inc-rule" style="background:{incidentStateColor(incident.state)}"></div>
-
+  <!-- The whole border takes the state's hue, so the outcome registers before
+       the text is read; the state itself is named beside the title. -->
+  <article class="inc" style:--inc-state={incidentStateColor(incident.state)}>
     <header class="inc-head">
+      <h1>{incident.title}</h1>
       <div class="inc-badges">
-        <span class="state" style="color:{incidentStateColor(incident.state)}">
-          <span class="sdot" style="background:{incidentStateColor(incident.state)}"></span>
-          {incident.state}
+        <span class="state">
+          <span class="sdot" aria-hidden="true"></span>
+          {incidentStateLabel(incident.state)}
         </span>
         {#if incident.global}<span class="tag">Global</span>{/if}
       </div>
-      <h1>{incident.title}</h1>
       <p class="inc-sub">
         {#if incident.state === 'resolved'}
           Resolved after {formatDuration(incident.duration_ms)}
@@ -99,7 +107,7 @@
               <div class="tl-main">
                 <div class="tl-head">
                   <span class="tl-state" style="color:{incidentStateColor(u.state)}">
-                    {u.state}
+                    {incidentStateLabel(u.state)}
                   </span>
                   <time class="muted" datetime={new Date(u.created_at).toISOString()}>
                     {formatAbsolute(u.created_at)}
@@ -126,7 +134,7 @@
         <ul class="mons">
           {#each incident.checks as c (c.check_id)}
             <li>
-              <span class="mono">{checkLabel(names, c.check_id)}</span>
+              <span dir="auto">{publicCheckLabel(names, c.check_id)}</span>
               {#if c.source === 'dependency'}
                 <span class="via" title={affectSourceNote(c.source)}>via dependency</span>
               {/if}
@@ -145,12 +153,9 @@
   }
   .inc {
     background: var(--bg-elev);
-    border: 1px solid var(--border);
+    border: 1px solid color-mix(in srgb, var(--inc-state) 42%, var(--border));
     border-radius: 12px;
     overflow: hidden;
-  }
-  .inc-rule {
-    height: 3px;
   }
   .inc-head {
     padding: 1.3rem 1.5rem 1.15rem;
@@ -160,24 +165,24 @@
     display: flex;
     align-items: center;
     gap: 0.5rem;
-    margin-bottom: 0.55rem;
+    margin: 0.5rem 0 0.35rem;
   }
   .state {
     display: inline-flex;
     align-items: center;
-    gap: 0.35rem;
-    font-size: 0.68rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
+    gap: 0.4rem;
+    color: var(--inc-state);
+    font-size: 0.8125rem;
+    font-weight: 600;
   }
   .sdot {
-    width: 6px;
-    height: 6px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
+    background: var(--inc-state);
   }
   .tag {
-    font-size: 0.66rem;
+    font-size: 0.75rem;
     text-transform: uppercase;
     letter-spacing: 0.06em;
     color: var(--text-dim);
@@ -210,7 +215,7 @@
   }
   .inc-block h2 {
     margin: 0 0 0.85rem;
-    font-size: 0.72rem;
+    font-size: 0.75rem;
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.08em;
@@ -266,14 +271,14 @@
     gap: 0.55rem;
     font-size: 0.78rem;
   }
+  /* Same sentence-case word as the state badge above, so one state never
+     reads as two different labels. */
   .tl-state {
     font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    font-size: 0.68rem;
+    font-size: 0.8125rem;
   }
   .auto {
-    font-size: 0.68rem;
+    font-size: 0.75rem;
     color: var(--text-dim);
     border: 1px solid var(--border);
     border-radius: 999px;
@@ -301,7 +306,7 @@
     border-bottom: none;
   }
   .via {
-    font-size: 0.72rem;
+    font-size: 0.75rem;
     color: var(--text-dim);
   }
 </style>

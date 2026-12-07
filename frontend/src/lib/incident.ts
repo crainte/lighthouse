@@ -20,6 +20,11 @@ export function checkLabel(names: Map<string, string>, checkId: string): string 
   return names.get(checkId) ?? checkId;
 }
 
+/** A public view may not have the monitor on this page, or it may no longer be public. */
+export function publicCheckLabel(names: Map<string, string>, checkId: string): string {
+  return names.get(checkId)?.trim() || 'Monitor name unavailable';
+}
+
 /// The lifecycle read as colour. `detected` is red because nobody has looked at
 /// it yet, and amber through blue as a human takes it over — the ramp says how
 /// far the response has got, not how bad the outage is.

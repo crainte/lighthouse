@@ -7,6 +7,7 @@
     name,
     status = 'up',
     paused = false,
+    quiet = false,
     count,
     noun = 'monitor',
     collapsed = false,
@@ -16,6 +17,9 @@
     status?: Status;
     /** All checks in this group are intentionally disabled. */
     paused?: boolean;
+    /** Every active member has stopped reporting on schedule: its status is
+     *  only last known, so the head doesn't present it as current. */
+    quiet?: boolean;
     /** Shown beside the name, e.g. "4 monitors". Omitted when undefined. */
     count?: number;
     /** Singular noun for the count label; pluralized with a trailing "s". */
@@ -34,6 +38,8 @@
   const statusLabel = $derived(
     paused
       ? 'Paused'
+      : quiet
+      ? 'Not reporting'
       : status === 'up'
       ? 'Operational'
       : status === 'degraded'
@@ -51,14 +57,14 @@
     aria-expanded={open}
   >
     <span class="group-name">
-      <span class="status-dot" style="background:{statusColor(paused ? 'unknown' : status)}"></span>
+      <span class="status-dot" style="background:{statusColor(paused || quiet ? 'unknown' : status)}"></span>
       {name}
       {#if count !== undefined}
         <span class="group-count">{count} {count === 1 ? noun : `${noun}s`}</span>
       {/if}
     </span>
     <span class="group-meta">
-      <span class="group-status {paused ? 'paused' : status}">{statusLabel}</span>
+      <span class="group-status {paused ? 'paused' : quiet ? 'quiet' : status}">{statusLabel}</span>
       <svg class="chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
         <path
           d="M9 6l6 6-6 6"
