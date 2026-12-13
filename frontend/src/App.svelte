@@ -478,14 +478,16 @@
   // page, which excludes every paged section. The maps are REPLACED rather than
   // merged: they then always hold exactly the current view's charts at the
   // current window, so no entry can survive at a stale range after `setDays`.
+  let chartRequest = 0;
   async function loadCharts(window: number, scope: string | null, page = statusPage) {
+    const request = ++chartRequest;
     const [strips, lines] = await Promise.all([
       fetchUptimeStrips(window, STRIP_SEGMENTS, scope, page, STATUS_PAGE_SIZE),
       fetchLatencyPoints(window * 24, STRIP_SEGMENTS, scope, page, STATUS_PAGE_SIZE),
     ]);
     // A response for a page or range already left must not replace the charts
     // now on screen.
-    if (days !== window || chartScope !== scope) return;
+    if (days !== window || chartScope !== scope || statusPage !== page || request !== chartRequest) return;
     uptime = Object.fromEntries(strips.checks.map((u) => [u.check_id, u]));
     sparkline = Object.fromEntries(lines.checks.map((l) => [l.check_id, l.points]));
   }
@@ -497,10 +499,33 @@
   const chartScope = $derived(view.name === 'group' ? view.sectionName : null);
   const statusScope = $derived(view.name === 'group' ? view.sectionName : null);
 
-  async function loadStatusPage(page: number) {
+  let statusRequest = 0;
+  let navigationRequest = 0;
+  let pageNavigationPending = false;
+  let backgroundStatusPending = false;
+  // Allow slow responses to complete across several polling intervals, but do
+  // not let a stalled transport block future refreshes or navigation forever.
+  const STATUS_TIMEOUT_MS = 120_000;
+  async function loadStatusPage(page: number): Promise<boolean> {
     const scope = statusScope;
-    const s = await fetchStatus(scope, page, STATUS_PAGE_SIZE);
-    if (statusScope !== scope) return;
+    const request = ++statusRequest;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let s;
+    try {
+      s = await Promise.race([
+        fetchStatus(scope, page, STATUS_PAGE_SIZE, false, controller.signal),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error('Status request timed out'));
+            controller.abort();
+          }, STATUS_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (statusScope !== scope || request !== statusRequest) return false;
     checks = s.checks;
     statusPage = s.page;
     statusTotal = s.total_checks;
@@ -509,14 +534,35 @@
     fleet = s.agents;
     regionReportsSeen = s.region_reports_seen ?? null;
     maintenance = s.maintenance;
+    return true;
+  }
+
+  // Do not let periodic or WebSocket refreshes supersede a pending page
+  // navigation, or each other if a request takes longer than the poll period.
+  async function refreshVisibleStatus(): Promise<boolean> {
+    if (loading || pageNavigationPending || backgroundStatusPending) return false;
+    backgroundStatusPending = true;
+    try {
+      return await loadStatusPage(statusPage);
+    } finally {
+      backgroundStatusPending = false;
+    }
   }
 
   function setStatusPage(page: number) {
     if (page < 0 || (page === statusPage && !loading)) return;
+    const navigation = ++navigationRequest;
+    pageNavigationPending = true;
     void loadStatusPage(page)
-      .then(() => loadCharts(days, statusScope, page))
+      .then((applied) => {
+        if (navigation === navigationRequest) pageNavigationPending = false;
+        return applied ? loadCharts(days, statusScope, page) : undefined;
+      })
       .catch(() => {
         // Retain the currently coherent status and charts when a page fails.
+      })
+      .finally(() => {
+        if (navigation === navigationRequest) pageNavigationPending = false;
       });
   }
   // Returning from a check page restores the same scope and range. Keep those
@@ -599,11 +645,9 @@
   async function refreshStatusData() {
     refreshOperatorFeeds();
     void loadPublicIncidents(days);
-    if (!loading) {
-      await loadStatusPage(statusPage).then(() => (error = null)).catch(() => {
-        // Keep the last known service observations during a background failure.
-      });
-    }
+    await refreshVisibleStatus().then((applied) => { if (applied) error = null; }).catch(() => {
+      // Keep the last known service observations during a background failure.
+    });
   }
 
   // The window bounds resolved incidents, not open ones. Keep the last known
@@ -771,9 +815,11 @@
   $effect(() => {
     if (view.name !== 'home' && view.name !== 'group') return;
     const scope = statusScope;
+    ++navigationRequest;
+    pageNavigationPending = false;
     statusPage = 0;
     void loadStatusPage(0)
-      .then(() => loadCharts(days, scope, 0))
+      .then((applied) => applied ? loadCharts(days, scope, 0) : undefined)
       .catch(() => {
         // The normal load error path remains responsible for initial failures.
       });
@@ -849,11 +895,13 @@
     window.addEventListener('storage', syncFromStorage);
     document.addEventListener('visibilitychange', refreshDate);
     load();
-    // A global-only deployment has no regional state-change events to trigger
-    // updates. Recheck quietly until the first region reports, without making
-    // the page flash "Loading" every 30 seconds.
-    const bootstrapPoll = window.setInterval(() => {
-      if (view.name === 'home' && !loading && waitingForRegions) void resync();
+    // Successful probes do not necessarily emit state-change events. Refresh
+    // the visible status snapshot so observation timestamps remain current.
+    // Waiting global nodes also need the incident and chart resync path.
+    const statusPoll = window.setInterval(() => {
+      if (loading || pageNavigationPending || document.visibilityState !== 'visible') return;
+      if (view.name === 'home' && waitingForRegions) void resync();
+      else if (view.name === 'home' || view.name === 'group') void refreshVisibleStatus().catch(() => { /* Retain last-known observations. */ });
     }, 30_000);
     // Cookie-only: the server is the sole authority on whether we're signed in.
     void checkSession();
@@ -896,7 +944,7 @@
     window.addEventListener('popstate', onPop);
     return () => {
       window.clearInterval(dateInterval);
-      window.clearInterval(bootstrapPoll);
+      window.clearInterval(statusPoll);
       window.removeEventListener('storage', syncFromStorage);
       document.removeEventListener('visibilitychange', refreshDate);
       conn.close();
@@ -1159,7 +1207,7 @@
        {/if}
      </section>
    {:else}
-     <PublicStatusHero {checks} incidents={publicIncidents} sections={sectionRollups} {waitingForRegions} {incidentFeed} scene={publicLighthouseScene} now={clockMs} />
+     <PublicStatusHero {checks} incidents={publicIncidents} sections={sectionRollups} {waitingForRegions} {incidentFeed} incidentHistoryCapped={publicHistoryCapped && publicIncidentWindow === days} scene={publicLighthouseScene} now={clockMs} />
      {#if waitingForRegions}
        <section class="public-awaiting-card public-history-destination" id="public-incidents" aria-label="Waiting for monitoring deployment" tabindex="-1" bind:this={historyDestination}>
          <div class="public-awaiting-heading">

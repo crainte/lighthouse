@@ -66,6 +66,19 @@ describe('public status lighthouse hero', () => {
     expect(region).toHaveAttribute('data-health', 'operational');
   });
 
+  it('does not imply no incidents when incident history is capped', () => {
+    render(PublicStatusHero, { props: { checks: [check('dns', 'up')], incidents: [], incidentHistoryCapped: true } });
+    const region = screen.getByRole('region', { name: 'Current service status' });
+    expect(region).toHaveAttribute('data-health', 'unconfirmed');
+    expect(region).toHaveTextContent('Incident history is incomplete');
+    expect(region).not.toHaveTextContent(/no active incidents|all systems operational/i);
+  });
+
+  it('makes capped history clear even when an incident is visible', () => {
+    render(PublicStatusHero, { props: { checks: [check('dns', 'up')], incidents: [incident], incidentHistoryCapped: true } });
+    expect(screen.getByRole('region', { name: 'Current service status' })).toHaveTextContent('additional ongoing incidents may be missing');
+  });
+
   it('changes to an incident treatment when the public API reports one', () => {
     render(PublicStatusHero, { props: { checks: [check('dns', 'up')], incidents: [incident] } });
     const region = screen.getByRole('region', { name: 'Current service status' });
@@ -85,7 +98,8 @@ describe('public status lighthouse hero', () => {
       },
     });
     const region = screen.getByRole('region', { name: 'Current service status' });
-    expect(region).toHaveAttribute('data-health', 'outage');
+    expect(region).toHaveAttribute('data-health', 'unknown');
+    expect(region).toHaveTextContent('previously reported failure may be out of date');
     expect(region).not.toHaveTextContent('All systems operational');
   });
 });

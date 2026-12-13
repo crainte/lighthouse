@@ -277,9 +277,11 @@ export function fetchStatus(
   page = 0,
   limit = 100,
   all = false,
+  signal?: AbortSignal,
 ): Promise<StatusResponse> {
   return getJson<StatusResponse>(
     `/api/v1/status?page=${page}&limit=${limit}${sectionParam(section)}${all ? "&all=true" : ""}`,
+    signal,
   );
 }
 

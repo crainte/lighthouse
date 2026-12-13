@@ -43,18 +43,29 @@ export function summarizePublicStatus(
   const liveSections = sections.filter(
     (section) => !(section.paused && section.paused === (section.checks ?? 0) && (section.checks ?? 0) > 0),
   );
-  const states = [...activeChecks.map((check) => check.status), ...liveSections.map((section) => section.status)];
-  const sectionsDown = liveSections.some((section) => section.status === 'down');
-  const sectionsDegraded = liveSections.some((section) => section.status === 'degraded');
+  const isQuiet = (check: typeof activeChecks[number]) => now !== undefined &&
+    freshness({ enabled: check.enabled, last_check: check.last_check ?? Number.NaN, cron: check.cron }, now) === 'stale';
+  const quietChecks = activeChecks.filter(isQuiet);
+  const currentChecks = activeChecks.filter((check) => !isQuiet(check));
+  // Section rollups have no observation timestamps. When a clock is supplied,
+  // they cannot independently confirm current health; visible checks can.
+  const sectionsDown = now === undefined && liveSections.some((section) => section.status === 'down');
+  const sectionsDegraded = now === undefined && liveSections.some((section) => section.status === 'degraded');
   const sectionsUnknown = liveSections.some((section) => section.status === 'unknown');
-  const down = activeChecks.filter((check) => check.status === 'down').length;
-  const degraded = activeChecks.filter((check) => check.status === 'degraded').length;
+  const unseenSections = liveSections.filter((section) =>
+    (section.checks ?? 0) > checks.filter((check) => section.name !== undefined && check.group === section.name).length,
+  );
+  const unconfirmedSectionFailure = now !== undefined && unseenSections.some((section) => section.status === 'down' || section.status === 'degraded');
+  const unconfirmedSectionHealth = now !== undefined && unseenSections.some((section) => section.status === 'up');
+  const states = [...currentChecks.map((check) => check.status), ...(now === undefined ? liveSections.map((section) => section.status) : [])];
+  const down = currentChecks.filter((check) => check.status === 'down').length;
+  const degraded = currentChecks.filter((check) => check.status === 'degraded').length;
   const incidentLabel = activeIncidentCount === 1 ? '1 active incident' : `${activeIncidentCount} active incidents`;
   if (down || sectionsDown) {
     const observedImpact = sectionsDown ? 'At least one service section is down.' : `${down} ${down === 1 ? 'monitor is' : 'monitors are'} down.`;
     return {
       tone: 'outage',
-      title: states.every((status) => status === 'down') ? 'Major service outage' : 'Partial service outage',
+      title: quietChecks.length === 0 && states.every((status) => status === 'down') ? 'Major service outage' : 'Partial service outage',
       detail: activeIncidentCount ? incidentLabel : `${observedImpact} An incident update may not have been published yet.`,
       activeIncidentCount,
     };
@@ -71,25 +82,28 @@ export function summarizePublicStatus(
     tone: 'incident', title: activeIncidentCount === 1 ? 'Active incident' : incidentLabel,
     detail: 'See the latest published update below.', activeIncidentCount,
   };
-  if (states.length === 0) return {
+  if (activeChecks.length === 0 && liveSections.length === 0) return {
     tone: 'unknown', title: 'No status data available',
     detail: 'No monitor observations are available on this page yet.', activeIncidentCount,
   };
-  const unknown = activeChecks.filter((check) => check.status === 'unknown').length;
-  if (unknown || sectionsUnknown) return {
+  const unknown = currentChecks.filter((check) => check.status === 'unknown').length;
+  const quietFailures = quietChecks.filter((check) => check.status === 'down' || check.status === 'degraded').length;
+  const quietUnknown = quietChecks.filter((check) => check.status === 'unknown').length;
+  if (unknown || sectionsUnknown || quietFailures || quietUnknown || unconfirmedSectionFailure) return {
     tone: 'unknown', title: 'Some service status is unknown',
-    detail: sectionsUnknown ? 'At least one service section has unknown status. This is not automatically an outage.' : `${unknown} ${unknown === 1 ? 'monitor has' : 'monitors have'} no known observation. This is not automatically an outage.`,
+    detail: quietFailures || unconfirmedSectionFailure
+      ? 'A previously reported failure may be out of date, so current service health can’t be confirmed. Check incident updates for more information.'
+      : sectionsUnknown ? 'At least one service section has unknown status. This is not automatically an outage.' : `${unknown + quietUnknown} ${unknown + quietUnknown === 1 ? 'monitor has' : 'monitors have'} no known observation. This is not automatically an outage.`,
     activeIncidentCount,
   };
-  const quiet = now === undefined ? 0 : activeChecks.filter(
-    (check) => freshness({ enabled: check.enabled, last_check: check.last_check ?? Number.NaN, cron: check.cron }, now) === 'stale',
-  ).length;
-  // A rollup is built from the same monitors, with no freshness of its own.
-  // It only adds evidence when it covers monitors this page doesn't show.
-  const unseenSections = liveSections.filter((section) =>
-    (section.checks ?? 0) > checks.filter((check) => section.name !== undefined && check.group === section.name).length,
-  ).length;
-  if (quiet && quiet === activeChecks.length && unseenSections === 0) return {
+  if (unconfirmedSectionHealth) return {
+    tone: 'stale', title: 'Last known: operational',
+    detail: 'Some service sections have no observation timestamps, so current health can’t be confirmed.',
+    activeIncidentCount,
+  };
+  const quiet = quietChecks.length;
+  // A rollup only adds evidence when it covers monitors this page doesn't show.
+  if (quiet && quiet === activeChecks.length && unseenSections.length === 0) return {
     tone: 'stale', title: 'Last known: operational',
     detail: 'No monitor has reported on schedule recently, so current health can’t be confirmed. This isn’t automatically an outage.',
     activeIncidentCount,

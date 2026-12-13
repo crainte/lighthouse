@@ -136,17 +136,48 @@ describe('stale observations in the verdict', () => {
     expect(summarizePublicStatus([quiet], []).tone).toBe('operational');
   });
 
-  it('keeps incidents and observed failures ahead of staleness', () => {
+  it('does not describe stale failures as current outages', () => {
     expect(summarizePublicStatus([quiet], [incident()], [], false, NOW).tone).toBe('incident');
-    expect(summarizePublicStatus([{ ...quiet, status: 'down' }], [], [], false, NOW).tone).toBe('outage');
+    for (const status of ['down', 'degraded'] as const) {
+      const staleFailure = { ...quiet, status };
+      const summary = summarizePublicStatus([staleFailure], [], [], false, NOW);
+      expect(summary.tone).toBe('unknown');
+      expect(summary.detail).toMatch(/previously reported failure may be out of date/);
+      expect(summarizePublicStatus([live, staleFailure], [], [], false, NOW).tone).toBe('unknown');
+      expect(summarizePublicStatus([staleFailure], [incident()], [], false, NOW).tone).toBe('incident');
+    }
+    expect(summarizePublicStatus([{ ...quiet, status: 'unknown' }], [], [], false, NOW).tone).toBe('unknown');
+    expect(summarizePublicStatus([{ ...live, status: 'down' }, quiet], [], [], false, NOW).title).toBe('Partial service outage');
+  });
+
+  it('does not treat untimestamped hidden-section failures as current', () => {
+    const summary = summarizePublicStatus([live], [], [{ name: 'Hidden', status: 'down', checks: 3 }], false, NOW);
+    expect(summary.tone).toBe('unknown');
+    expect(summary.detail).toMatch(/previously reported failure may be out of date/);
+    // A current visible failure still takes precedence.
+    expect(summarizePublicStatus([{ ...live, status: 'down' }], [], [{ name: 'Hidden', status: 'down', checks: 3 }], false, NOW).tone).toBe('outage');
+  });
+
+  it('does not confirm health from an unseen untimestamped healthy section', () => {
+    const section = { name: 'Hidden', status: 'up' as const, checks: 3, paused: 0 };
+    const summary = summarizePublicStatus([], [], [section], false, NOW);
+    expect(summary.tone).toBe('stale');
+    expect(summary.title).toBe('Last known: operational');
+    expect(summary.detail).toMatch(/no observation timestamps.*can’t be confirmed/);
+    expect(summarizePublicStatus([live], [], [section], false, NOW).tone).toBe('stale');
+    expect(summarizePublicStatus([{ ...live, status: 'down' }], [], [section], false, NOW).tone).toBe('outage');
+    expect(summarizePublicStatus([{ ...live, status: 'degraded' }], [], [section], false, NOW).tone).toBe('degraded');
+    expect(summarizePublicStatus([], [incident()], [section], false, NOW).tone).toBe('incident');
+    // Preserve the existing behavior when a clock is not supplied.
+    expect(summarizePublicStatus([], [], [section]).tone).toBe('operational');
   });
 
   it('counts a rollup as evidence only for monitors this page does not show', () => {
     const inGroup = { ...quiet, group: 'Core' };
     // Every member is on the page and quiet: the rollup adds nothing.
     expect(summarizePublicStatus([inGroup, inGroup], [], [{ name: 'Core', status: 'up', checks: 2, paused: 0 }], false, NOW).tone).toBe('stale');
-    // The rollup covers members behind pagination or a section page.
-    expect(summarizePublicStatus([inGroup], [], [{ name: 'Core', status: 'up', checks: 3, paused: 0 }], false, NOW).tone).toBe('operational');
-    expect(summarizePublicStatus([quiet], [], [{ name: 'Edge', status: 'up', checks: 3, paused: 0 }], false, NOW).tone).toBe('operational');
+    // Unseen members have no timestamp: their health is last known, not confirmed.
+    expect(summarizePublicStatus([inGroup], [], [{ name: 'Core', status: 'up', checks: 3, paused: 0 }], false, NOW).tone).toBe('stale');
+    expect(summarizePublicStatus([quiet], [], [{ name: 'Edge', status: 'up', checks: 3, paused: 0 }], false, NOW).tone).toBe('stale');
   });
 });
