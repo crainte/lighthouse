@@ -56,7 +56,18 @@ impl rustls::client::danger::ServerCertVerifier for CertCapture {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        // These are the schemes we advertise, not ones we check: this verifier
+        // accepts every certificate so it can read an expiry that is already
+        // invalid. Asking the ring provider keeps the list identical to what
+        // the rest of the process negotiates.
+        //
+        // rustls 0.23.48 deprecated the provider constructor because *ring*
+        // has no post-quantum key exchange; rustls' own crate-feature fallback
+        // suppresses the same warning, and there is no public accessor for the
+        // algorithm list. Revisit when we move to aws-lc-rs.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        provider
             .signature_verification_algorithms
             .supported_schemes()
     }
