@@ -81,16 +81,25 @@ export function rollup(policy: RollupPolicy, children: RegionTreeState[]): Regio
  *
  * `down_when` must be no easier to satisfy than `degraded_when`, or a node could
  * go Down without ever being Degraded and the state machine would skip an edge
- * the alerting code assumes exists. Checked across a range of fleet sizes
- * because Majority and Quorum change places as `n` moves.
+ * the alerting code assumes exists. A constant number of boundary witnesses
+ * suffices for every fleet size; do not scan up to the configured quorum.
  */
 export function policyProblem(policy: RollupPolicy): string | null {
   for (const t of [policy.degraded_when, policy.down_when]) {
-    if (typeof t !== 'string' && !(Number.isInteger(t.quorum) && t.quorum >= 1)) {
-      return 'Quorum values must be whole numbers, at least 1.';
+    if (typeof t !== 'string' && !(Number.isInteger(t.quorum) && t.quorum >= 1 && t.quorum <= 0xffff_ffff)) {
+      return 'Quorum values must be whole numbers, at least 1 and at most 4294967295.';
     }
   }
-  for (let n = 1; n <= 9; n++) {
+  // Any/majority/all mismatches appear by n=3. For down quorum q,
+  // q+1 detects all or a larger quorum; 2q detects majority. Other
+  // pairings are always ordered. u32 quorums and twice their value are
+  // exactly representable by JS numbers.
+  const candidates = [2, 3];
+  if (typeof policy.down_when !== 'string') {
+    const q = policy.down_when.quorum;
+    candidates.push(q + 1, 2 * q);
+  }
+  for (const n of candidates) {
     if (strictness(policy.down_when, n) < strictness(policy.degraded_when, n)) {
       return `With ${n} ${n === 1 ? 'child' : 'children'}, "down" is easier to satisfy than "degraded", so this node could go down without ever being degraded.`;
     }

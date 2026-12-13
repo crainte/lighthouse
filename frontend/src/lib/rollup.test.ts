@@ -8,6 +8,7 @@ import {
   rollup,
   samePolicy,
   satisfied,
+  strictness,
   thresholdPhrase,
 } from './rollup';
 
@@ -135,6 +136,25 @@ describe('policyProblem', () => {
     expect(policyProblem({ degraded_when: 'any', down_when: { quorum: 1.5 } })).toMatch(
       /whole numbers/,
     );
+  });
+
+  it('covers large quorum boundaries without scanning the fleet', () => {
+    const max = 0xffff_ffff;
+    expect(policyProblem({ degraded_when: 'all', down_when: { quorum: 10 } })).toMatch(/11 children/);
+    expect(policyProblem({ degraded_when: 'majority', down_when: { quorum: max } })).toMatch(/8589934590 children/);
+    expect(policyProblem({ degraded_when: { quorum: max }, down_when: { quorum: max - 1 } })).toMatch(/4294967295 children/);
+    expect(policyProblem({ degraded_when: { quorum: max }, down_when: { quorum: max } })).toBeNull();
+    expect(policyProblem({ degraded_when: 'any', down_when: { quorum: max + 1 } })).toMatch(/at most 4294967295/);
+    expect(policyProblem({ degraded_when: 'any', down_when: { quorum: Infinity } })).toMatch(/whole numbers/);
+  });
+
+  it('agrees with exhaustive fleet sizes for every small threshold pairing', () => {
+    const thresholds: Threshold[] = ['any', 'majority', 'all', ...Array.from({ length: 20 }, (_, i) => ({ quorum: i + 1 }))];
+    for (const degraded_when of thresholds) for (const down_when of thresholds) {
+      const invalid = Array.from({ length: 100 }, (_, i) => i + 1)
+        .some((n) => strictness(down_when, n) < strictness(degraded_when, n));
+      expect(!!policyProblem({ degraded_when, down_when }), `${JSON.stringify({ degraded_when, down_when })}`).toBe(invalid);
+    }
   });
 
   it('catches an incoherence that only appears at some fleet sizes', () => {

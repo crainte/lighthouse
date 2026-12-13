@@ -46,11 +46,11 @@ const tree: RegionTreeResponse = {
   ],
 };
 
-async function setup() {
+async function setup(nodeMode: 'coordinator' | 'global' = 'coordinator') {
   mocks.fetchRegionTree.mockResolvedValue(tree);
   mocks.listRollupPolicies.mockResolvedValue([]);
   mocks.upsertRollupPolicy.mockImplementation(async (value) => value);
-  const view = render(RegionTreeAdmin, { props: { onexpired: vi.fn() } });
+  const view = render(RegionTreeAdmin, { props: { onexpired: vi.fn(), nodeMode } });
   await screen.findByRole('region', { name: 'Global' });
   return view;
 }
@@ -100,6 +100,35 @@ describe('RegionTreeAdmin location tree', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Offline');
     expect(screen.getByRole('region', { name: 'Global' })).toBeInTheDocument();
+  });
+
+  it('keeps impact unavailable during a retry and rejects overlapping refreshes', async () => {
+    const complete = structuredClone(tree);
+    complete.checks[0].effective_policy_source = 'built_in_default';
+    complete.checks[0].children_complete = true;
+    mocks.fetchRegionTree.mockResolvedValueOnce(complete);
+    await setup();
+    await fireEvent.click(screen.getAllByRole('button', { name: /Edit policy/ })[0]);
+    expect(screen.getByRole('region', { name: 'Check impact preview' })).toHaveTextContent('0 projected location-state changes among 1 evaluated checks');
+
+    mocks.fetchRegionTree.mockRejectedValueOnce(new Error('Offline'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh snapshot' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Offline');
+    expect(screen.getByRole('region', { name: 'Check impact preview' })).toHaveTextContent('No checks can be evaluated');
+
+    let resolveTree!: (value: RegionTreeResponse) => void;
+    mocks.fetchRegionTree.mockImplementationOnce(() => new Promise<RegionTreeResponse>((resolve) => { resolveTree = resolve; }));
+    const before = mocks.fetchRegionTree.mock.calls.length;
+    const retry = screen.getByRole('button', { name: 'Retry refresh' });
+    // Dispatch both clicks before Svelte can render the loading state.
+    retry.click();
+    retry.click();
+    expect(mocks.fetchRegionTree).toHaveBeenCalledTimes(before + 1);
+    await waitFor(() => expect(screen.getByText('Loading region tree…')).toBeInTheDocument());
+    expect(screen.queryByRole('region', { name: 'Check impact preview' })).not.toBeInTheDocument();
+    resolveTree(complete);
+    await waitFor(() => expect(screen.getByRole('region', { name: 'Check impact preview' })).toHaveTextContent('0 projected location-state changes among 1 evaluated checks'));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('distinguishes a successful save from a failed health refresh', async () => {
@@ -165,7 +194,7 @@ describe('RegionTreeAdmin location tree', () => {
     const global = { ...tree.checks[0], effective_policy_source: 'global_aggregate' as const, children_complete: false };
     const fallback = { ...tree.checks[0], check_id: 'fallback', name: 'Fallback', effective_policy_source: 'built_in_default' as const, children_complete: true, regions: [] };
     mocks.fetchRegionTree.mockResolvedValueOnce({ checks: [global, fallback] });
-    await setup();
+    await setup('global');
     await fireEvent.click(screen.getAllByRole('button', { name: /Edit policy/ })[0]);
     expect(screen.getByText(/No checks can be evaluated/)).toBeInTheDocument();
     expect(screen.getAllByText('Impact unavailable')).toHaveLength(2);
@@ -175,6 +204,22 @@ describe('RegionTreeAdmin location tree', () => {
     }
     expect(screen.getByText('Check default status')).toBeInTheDocument();
     expect(screen.getByText(/each coordinator uses the check's configured default status/)).toBeInTheDocument();
+  });
+
+  it.each([
+    ['an empty response', { checks: [] }],
+    ['an older response without provenance', tree],
+  ])('explains global policy scope with %s', async (_label, response) => {
+    mocks.fetchRegionTree.mockResolvedValueOnce(response);
+    await setup('global');
+    await fireEvent.click(screen.getAllByRole('button', { name: /Edit policy/ })[0]);
+    expect(screen.getByText(/global node's fixed aggregate of regional reports/)).toHaveTextContent("applies to each regional coordinator's own check root");
+  });
+
+  it('does not show the global-node explanation in coordinator mode', async () => {
+    await setup();
+    await fireEvent.click(screen.getAllByRole('button', { name: /Edit policy/ })[0]);
+    expect(screen.queryByText(/global node's fixed aggregate of regional reports/)).not.toBeInTheDocument();
   });
 
   it('distinguishes a coordinator root fallback from an unknown zone example', async () => {

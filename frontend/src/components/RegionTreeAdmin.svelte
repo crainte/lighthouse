@@ -2,6 +2,7 @@
   import type {
     RegionTreeResponse,
     RegionTreeState,
+    NodeMode,
     RollupNodeType,
     RollupPolicy,
     StoredRollupPolicy,
@@ -26,7 +27,7 @@
   } from '../lib/rollup';
   import NumberField from './NumberField.svelte';
 
-  let { onexpired }: { onexpired: () => void } = $props();
+  let { onexpired, nodeMode = 'coordinator' }: { onexpired: () => void; nodeMode?: NodeMode } = $props();
 
   type ThresholdKind = 'any' | 'majority' | 'all' | 'quorum';
   type ThresholdDraft = { kind: ThresholdKind; quorum: number };
@@ -288,19 +289,19 @@
     const ownPolicy = check.source === 'check_override';
     const locationPolicy = check.source === 'location_override' || check.source === 'built_in_default';
     const policyMatches = !!selected && !!check.effective && samePolicy(check.effective, nodePolicy(selected));
-    const eligible = !refreshError && !saving && !problem && locationPolicy && policyMatches && check.complete && known > 0;
+    const eligible = !loading && !refreshError && !saving && !problem && locationPolicy && policyMatches && check.complete && known > 0;
     const next = eligible ? rollup(draftPolicy, check.children) : null;
     return { ...check, observations, known, ownPolicy, locationPolicy, next, changed: next !== null && next !== check.state };
   }));
   const impactChanged = $derived(impact.filter((item) => item.changed).length);
-  const impactUsesLocation = $derived(impact.filter((item) => !refreshError && !saving && item.locationPolicy).length);
-  const impactOwn = $derived(impact.filter((item) => !refreshError && !saving && item.ownPolicy).length);
-  const impactUnavailable = $derived(impact.filter((item) => refreshError || saving || (!item.ownPolicy && item.next === null)).length);
+  const impactUsesLocation = $derived(impact.filter((item) => !loading && !refreshError && !saving && item.locationPolicy).length);
+  const impactOwn = $derived(impact.filter((item) => !loading && !refreshError && !saving && item.ownPolicy).length);
+  const impactUnavailable = $derived(impact.filter((item) => loading || refreshError || saving || (!item.ownPolicy && item.next === null)).length);
   const impactMatches = $derived(impact.filter((item) => `${item.name} ${item.check_id}`.toLowerCase().includes(previewQuery.trim().toLowerCase())).sort((a, b) => Number(b.changed) - Number(a.changed) || a.name.localeCompare(b.name)));
   const impactPages = $derived(Math.max(1, Math.ceil(impactMatches.length / PREVIEW_PAGE_SIZE)));
   const impactPage = $derived(Math.min(previewPage, impactPages - 1));
   const impactRows = $derived(impactMatches.slice(impactPage * PREVIEW_PAGE_SIZE, (impactPage + 1) * PREVIEW_PAGE_SIZE));
-  const showsGlobalAggregate = $derived(selected?.node_type === 'global' && selected.perCheck.some((check) => check.source === 'global_aggregate'));
+  const showsGlobalAggregate = $derived(selected?.node_type === 'global' && nodeMode === 'global');
 
   const tierNodes = $derived.by(() => {
     const out: Record<RollupNodeType, PolicyNode[]> = { global: [], region: [], zone: [] };
@@ -354,25 +355,28 @@
     return e instanceof Error ? e.message : String(e);
   }
 
+  let refreshInFlight = false;
   async function refresh() {
-    if (saving || (tree && dirty && !window.confirm('Discard unsaved policy changes and refresh?'))) return;
+    if (refreshInFlight || saving || (tree && dirty && !window.confirm('Discard unsaved policy changes and refresh?'))) return;
     if (tree && dirty) selectedId = null;
+    refreshInFlight = true;
     loading = true;
-    refreshError = null;
     try {
       const [nextTree, nextPolicies] = await Promise.all([fetchRegionTree(), listRollupPolicies()]);
       tree = nextTree;
       policies = nextPolicies;
       snapshotReceivedAt = new Date();
+      refreshError = null;
     } catch (e) {
       refreshError = fail(e);
     } finally {
       loading = false;
+      refreshInFlight = false;
     }
   }
 
   async function save() {
-    if (!selected || saving || !dirty || samePolicy(draftPolicy, DEFAULTS[selected.node_type])) return;
+    if (!selected || loading || saving || !dirty || samePolicy(draftPolicy, DEFAULTS[selected.node_type])) return;
     if (problem) {
       error = problem;
       return;
@@ -405,7 +409,7 @@
   }
 
   async function remove() {
-    if (!selected || !storedFor || saving) return;
+    if (!selected || !storedFor || loading || saving) return;
     const node = selected;
     if (!window.confirm(`Delete the override for ${node.label}? This restores its built-in default.`)) return;
     saving = true;
