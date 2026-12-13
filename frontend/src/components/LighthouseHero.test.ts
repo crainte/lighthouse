@@ -27,10 +27,29 @@ afterEach(() => {
 });
 
 describe('LighthouseHero', () => {
-  it('does not draw a rotating beam over image-backed scenes', () => {
+  it('anchors the experimental light beam in the image scene', () => {
     const { container } = render(LighthouseHero);
-    expect(container.querySelector('.beam')).not.toBeInTheDocument();
+    expect(container.querySelector('.photo-scene .photo-beam')).toBeInTheDocument();
     expect(container.querySelector('.lantern-aura')).not.toBeInTheDocument();
+  });
+
+  it('persists the lighthouse beam preference independently of seasonal settings', async () => {
+    const first = render(LighthouseHero);
+    await fireEvent.click(screen.getByRole('button', { name: 'Seasonal atmosphere settings' }));
+    const toggle = screen.getByRole('checkbox', { name: /Lighthouse beam/ });
+    expect(toggle).toBeChecked();
+    await fireEvent.click(toggle);
+    expect(first.container.querySelector('.photo-landscape')).toHaveClass('beam-disabled');
+    expect(localStorage.getItem('lightkeeper-lighthouse-beam-v1')).toBe('off');
+
+    first.unmount();
+    const second = render(LighthouseHero);
+    await fireEvent.click(screen.getByRole('button', { name: 'Seasonal atmosphere settings' }));
+    expect(screen.getByRole('checkbox', { name: /Lighthouse beam/ })).not.toBeChecked();
+    expect(second.container.querySelector('.photo-landscape')).toHaveClass('beam-disabled');
+    await fireEvent.click(screen.getByRole('checkbox', { name: /Lighthouse beam/ }));
+    expect(second.container.querySelector('.photo-landscape')).not.toHaveClass('beam-disabled');
+    expect(localStorage.getItem('lightkeeper-lighthouse-beam-v1')).toBe('on');
   });
 
   it('changes and persists automatic and manual seasonal treatments without replacing health', async () => {
@@ -41,7 +60,7 @@ describe('LighthouseHero', () => {
     const scene = container.querySelector('.landscape');
     expect(scene).toHaveClass('summer', 'degraded');
     const photo = screen.getByTestId('photo-landscape');
-    const summerSource = photo.querySelector('img')?.getAttribute('src');
+    const summerSource = photo.querySelector('image')?.getAttribute('href');
     expect(photo).toHaveClass('summer', 'degraded');
 
     await fireEvent.click(screen.getByRole('button', { name: 'Seasonal atmosphere settings' }));
@@ -49,23 +68,23 @@ describe('LighthouseHero', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Fall' }));
     expect(scene).toHaveClass('fall', 'degraded');
     expect(photo).toHaveClass('fall', 'degraded');
-    const fallSource = photo.querySelector('img')?.getAttribute('src');
+    const fallSource = photo.querySelector('image')?.getAttribute('href');
     expect(fallSource).not.toBe(summerSource);
     expect(JSON.parse(localStorage.getItem(SEASONAL_STORAGE_KEY) ?? '{}')).toMatchObject({ mode: 'on', season: 'fall' });
 
     await fireEvent.click(screen.getByRole('button', { name: 'Winter' }));
     expect(photo).toHaveClass('winter', 'degraded');
-    expect(photo.querySelector('img')?.getAttribute('src')).not.toBe(fallSource);
+    expect(photo.querySelector('image')?.getAttribute('href')).not.toBe(fallSource);
 
     await fireEvent.click(screen.getByRole('button', { name: 'Spring' }));
     expect(photo).toHaveClass('spring', 'degraded');
-    expect(photo.querySelector('img')?.getAttribute('src')).not.toBe(summerSource);
+    expect(photo.querySelector('image')?.getAttribute('href')).not.toBe(summerSource);
 
     await fireEvent.click(screen.getByRole('button', { name: 'Off' }));
     expect(scene).toHaveAttribute('data-season', 'off');
     expect(scene).toHaveClass('degraded');
     expect(photo).toHaveAttribute('data-season', 'off');
-    expect(photo.querySelector('img')?.getAttribute('src')).not.toBe(summerSource);
+    expect(photo.querySelector('image')?.getAttribute('href')).not.toBe(summerSource);
   });
 
   it('reports preference changes to a shared parent and follows the updated scene', async () => {
@@ -98,6 +117,7 @@ describe('LighthouseHero', () => {
     vi.setSystemTime(new Date(2026, 11, 20, 12));
     vi.spyOn(Math, 'random').mockReturnValue(0);
     const { container } = render(LighthouseHero, { props: { health: 'down' } });
+    expect(container.querySelector('.photo-landscape')).not.toHaveClass('beam-playing');
     await tick();
     const scene = container.querySelector('.landscape');
     expect(scene).toHaveClass('winter', 'down');

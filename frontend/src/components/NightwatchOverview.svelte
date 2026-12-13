@@ -4,6 +4,7 @@
   import type { Agent, Alert, Check, FleetRow, Incident, IncidentGroup, MaintenanceNotice, UptimeResponse } from '../lib/api';
   import { fetchCluster, fetchRegionTree, type NodeMode, type RegionTreeResponse } from '../lib/admin';
   import { barColor, failureReason, formatDuration, formatLatency, formatRelativeTime, formatUptime } from '../lib/format';
+  import { regionFlag } from '../lib/regionFlag';
   import LighthouseHero from './LighthouseHero.svelte';
   import type { SeasonalPreferences } from '../lib/seasonalAtmosphere';
   import ConsoleIcon from './ConsoleIcon.svelte';
@@ -78,9 +79,13 @@
 
   let agents = $state<Agent[] | null>(null);
   let orphanedChecks = $state(0);
+  let agentsFetchResolved = $state(false);
+  let agentsFetchFailed = $state(false);
   let cluster = $state<{ self: string; live: number; total: number } | null>(null);
   let regionTree = $state<RegionTreeResponse | null>(null);
+  let regionFetchFailed = $state(false);
   let strips = $state<Record<string, UptimeResponse>>({});
+  let stripsFetchFailed = $state(false);
   let connectivityError = $state(false);
   let filter = $state<'all' | 'attention'>('all');
   let query = $state('');
@@ -105,7 +110,7 @@
     if (loading || disconnected) return 'unknown' as const;
     if (down > 0 || feed.some((item) => item.state !== 'monitoring')) return 'down' as const;
     if (degraded > 0) return 'degraded' as const;
-    if (!activeChecks.length || (unknown > 0 && unknown === activeChecks.length)) return 'unknown' as const;
+    if (!activeChecks.length || unknown > 0) return 'unknown' as const;
     return 'operational' as const;
   });
 
@@ -132,6 +137,7 @@
     affected: number;
     failing: number;
     unknownOnly: boolean;
+    hasUnknown: boolean;
     agentsLive: number | null;
     agentsTotal: number | null;
     freshness: string;
@@ -139,12 +145,12 @@
   };
 
   const stations = $derived.by((): Station[] => {
-    const byRegion = new Map<string, { affected: Set<string>; failing: Set<string>; known: boolean; zones: Set<string>; staleness: number | null }>();
+    const byRegion = new Map<string, { affected: Set<string>; failing: Set<string>; known: boolean; hasUnknown: boolean; zones: Set<string>; staleness: number | null }>();
     const pausedIds = new Set(checks.filter((check) => check.enabled === false).map((check) => check.check_id));
     const entry = (name: string) => {
       let value = byRegion.get(name);
       if (!value) {
-        value = { affected: new Set(), failing: new Set(), known: false, zones: new Set(), staleness: null };
+        value = { affected: new Set(), failing: new Set(), known: false, hasUnknown: false, zones: new Set(), staleness: null };
         byRegion.set(name, value);
       }
       return value;
@@ -154,6 +160,7 @@
         const value = entry(region.region);
         if (pausedIds.has(check.check_id)) continue;
         if (region.state !== 'unknown') value.known = true;
+        else value.hasUnknown = true;
         if (region.state === 'degraded' || region.state === 'down') value.affected.add(check.check_id);
         if (region.state === 'down') value.failing.add(check.check_id);
         for (const zone of region.zones) {
@@ -188,11 +195,16 @@
           affected: value.affected.size,
           failing: value.failing.size,
           unknownOnly: !value.known,
+          hasUnknown: value.hasUnknown,
           agentsLive,
           agentsTotal,
           freshness,
           reporting: (agentsLive ?? 0) > 0 || row?.status === 'up' || row?.status === 'degraded',
         };
+      })
+      .sort((a, b) => {
+        const priority = (station: Station) => station.failing ? 0 : station.affected ? 1 : station.agentsTotal !== null && station.agentsLive !== null && station.agentsLive < station.agentsTotal ? 2 : station.unknownOnly || station.hasUnknown ? 3 : 4;
+        return priority(a) - priority(b) || a.name.localeCompare(b.name);
       });
   });
   const reportingStations = $derived(stations.filter((station) => station.reporting).length);
@@ -201,7 +213,22 @@
   type AttentionItem = { key: string; icon: string; tone: string; title: string; body: string; mono?: string; action: string; run: () => void };
 
   const attentionItems = $derived.by((): AttentionItem[] => {
-    const items: AttentionItem[] = attention.map((check) => {
+    const items: AttentionItem[] = [];
+    if (agentsFetchFailed) {
+      items.push({
+        key: 'agents:unavailable',
+        icon: 'agents',
+        tone: 'warn',
+        title: 'Agent health could not be confirmed',
+        body: 'The latest agent and assignment data could not be loaded. Existing results may be out of date.',
+        action: 'Retry agent data →',
+        run: () => {
+          void loadConnectivity();
+          onPanel('agents');
+        },
+      });
+    }
+    items.push(...attention.map((check) => {
       const incident = feed.find((item) => 'checks' in item && item.checks.some((affected) => affected.check_id === check.check_id));
       const certificate = check.type === 'ssl' && check.status !== 'unknown';
       const reason = sentence(failureReason(check) ?? `${STATE_LABELS[check.status]} on its latest evaluation`);
@@ -215,7 +242,7 @@
         action: 'Inspect monitor →',
         run: () => onOpenCheck(check.check_id),
       };
-    });
+    }));
     if (staleAgents.length) {
       const single = staleAgents.length === 1 ? staleAgents[0] : null;
       items.push({
@@ -252,7 +279,7 @@
         run: () => onPanel('maintenance'),
       });
     }
-    return items.slice(0, 5);
+    return items;
   });
 
   const hero = $derived.by(() => {
@@ -264,13 +291,22 @@
     if (attention.length) {
       const regions = affectedStations.map((station) => station.name);
       const where = regions.length && regions.length < stations.length ? ` in ${regions.join(', ')}` : '';
-      const others = regions.length && regions.length < stations.length ? ' Your other regions are operating normally.' : '';
+      const others = regions.length && regions.length < stations.length ? ' Other regions are not marked as affected.' : '';
       const count = attention.length === 1 ? 'One monitor needs' : `${attention.length} monitors need`;
-      const title = down === 0 ? 'Degraded performance' : down === activeChecks.length ? 'Major service disruption' : 'Partial service disruption';
+      const unknownOnly = down === 0 && degraded === 0 && unknown > 0;
+      const title = unknownOnly
+        ? unknown === 1 ? 'Monitor status unknown' : 'Monitor statuses unknown'
+        : down === 0 ? 'Degraded performance' : down === activeChecks.length ? 'Major service disruption' : 'Partial service disruption';
+      const unknownSummary = unknown > 0 && !unknownOnly
+        ? ` ${unknown} ${unknown === 1 ? 'monitor has' : 'monitors have'} unknown status.`
+        : '';
       const action = feed[0]
         ? { label: 'Review active incident', run: () => openIncident(feed[0]) }
         : { label: 'Review affected monitors', run: showAttention };
-      return { tone: down ? 'bad' : 'warn', title, text: `${count} attention${where}.${others}`, action };
+      const attentionText = unknownOnly
+        ? `${unknown === 1 ? 'One monitor’s status could not be confirmed' : `${unknown} monitors’ statuses could not be confirmed`}${where}.${others}`
+        : `${count} attention${where}.${unknownSummary}${others}`;
+      return { tone: down ? 'bad' : 'warn', title, text: attentionText, action };
     }
     const scope = hasMore ? `All ${activeChecks.length} shown active monitors are` : `All ${activeChecks.length} active ${activeChecks.length === 1 ? 'monitor is' : 'monitors are'}`;
     const regions = stations.length ? ` ${reportingStations} of ${stations.length} ${stations.length === 1 ? 'region is' : 'regions are'} reporting.` : '';
@@ -278,7 +314,7 @@
       tone: 'good',
       title: hasMore ? 'Shown monitors operational' : 'All systems operational',
       text: `${scope} passing their checks.${regions}`,
-      action: stations.length ? { label: 'Explore regional health', run: () => onPanel('region-tree') } : { label: 'View all monitors', run: () => onPanel('checks') },
+      action: { label: 'View all monitors', run: () => onPanel('checks') },
     };
   });
 
@@ -318,7 +354,9 @@
 
   function showAttention() {
     filter = 'attention';
-    monitorsPanel?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    query = '';
+    monitorsPanel?.focus({ preventScroll: true });
+    monitorsPanel?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'start' });
   }
 
   function bars(check: Check) {
@@ -353,11 +391,16 @@
     const agentData = settled(agentResult);
     const clusterData = settled(clusterResult);
     const treeData = settled(treeResult);
-    agents = agentData?.agents ?? null;
-    orphanedChecks = agentData ? (agentData.checks_with_no_live_agent_total ?? agentData.checks_with_no_live_agent.length) : 0;
+    agentsFetchResolved = true;
+    agentsFetchFailed = !agentData;
+    if (agentData) {
+      agents = agentData.agents;
+      orphanedChecks = agentData.checks_with_no_live_agent_total ?? agentData.checks_with_no_live_agent.length;
+    }
     cluster = clusterData
       ? { self: clusterData.self.node_id, total: clusterData.members.length, live: clusterData.members.filter((member) => member.state === 'alive').length }
       : null;
+    regionFetchFailed = !treeData;
     if (treeData) regionTree = treeData;
     connectivityError = !agentData || !clusterData;
   }
@@ -366,15 +409,20 @@
     const key = checks.map((check) => `${check.check_id}:${check.status}`).join(',');
     if (!force && key === stripsKey) return;
     stripsKey = key;
+    const request = ++stripsRequest;
     if (!checks.length) {
       strips = {};
+      stripsFetchFailed = false;
       return;
     }
-    const request = ++stripsRequest;
     try {
       const response = await fetchUptimeStrips(1, BUCKETS, null, 0, 100, true);
-      if (request === stripsRequest) strips = Object.fromEntries(response.checks.map((strip) => [strip.check_id, strip]));
+      if (request === stripsRequest) {
+        strips = Object.fromEntries(response.checks.map((strip) => [strip.check_id, strip]));
+        stripsFetchFailed = false;
+      }
     } catch (failure) {
+      if (request === stripsRequest) stripsFetchFailed = true;
       if (isUnauthorized(failure)) onExpired();
     }
   }
@@ -402,7 +450,6 @@
   <section class="hero" aria-labelledby="hero-title">
     <LighthouseHero health={lighthouseHealth} {seasonalPreferences} {seasonalNow} {onSeasonalPreferencesChange} />
     <div class="hero-copy">
-      <div class="hero-kicker"><span class={hero.tone} aria-hidden="true">◈</span>Infrastructure at a glance</div>
       <h1 id="hero-title">{hero.title}</h1>
       <p>{hero.text}</p>
       {#if hero.action}
@@ -439,7 +486,7 @@
       <div class="metric-label">Live agents</div>
       <div class="metric-value">{liveAgents ? onlineAgents : '—'}{#if liveAgents}<small>{' / '}{liveAgents.length}</small>{/if}</div>
       <div class="metric-meta">
-        {#if !liveAgents}{connectivityError ? 'Connectivity unknown' : 'Checking connectivity…'}{:else if !liveAgents.length}No agents have reported{:else if staleAgents.length}<span class="warn">{staleAgents.length} {staleAgents.length === 1 ? 'agent' : 'agents'} not reporting</span>{:else}All agents reporting{/if}
+        {#if agentsFetchFailed}Last known · current connectivity unknown{:else if !liveAgents}{connectivityError ? 'Connectivity unknown' : 'Checking connectivity…'}{:else if !liveAgents.length}No agents have reported{:else if staleAgents.length}<span class="warn">{staleAgents.length} {staleAgents.length === 1 ? 'agent' : 'agents'} not reporting</span>{:else}All agents reporting{/if}
       </div>
     </div>
   </section>
@@ -476,39 +523,7 @@
         {/if}
       </section>
 
-      <section class="panel" aria-labelledby="regions-title">
-        <div class="panel-head">
-          <div class="panel-heading"><h2 id="regions-title">Regional stations</h2><span class="counter">{stations.length}</span></div>
-          <button class="text-link" onclick={() => onPanel('region-tree')}>Explore regions ↗</button>
-        </div>
-        {#if stations.length}
-          <div class="region-meta"><span>Service health by region</span><span>Reporting to <span class="mono-text">{cluster?.self ?? nodeMode}</span></span></div>
-          <div class="stations" style="--stations: {Math.min(stations.length, 4)}">
-            {#each stations as station (station.name)}
-              <div class="station" class:affected={station.affected > 0} class:unknown={station.unknownOnly}>
-                <span class="station-beacon"><ConsoleIcon name="station" /></span>
-                <div>
-                  <button onclick={() => onPanel('region-tree')}><span class="station-name mono-text">{station.name}</span></button>
-                  <div class="station-location">{station.location}</div>
-                </div>
-                <div class="station-summary">
-                  <div class="station-state {station.unknownOnly ? 'quiet' : station.failing ? 'bad' : station.affected ? 'warn' : 'good'}">
-                    {station.unknownOnly ? '○ Unknown' : station.affected ? `${station.failing ? '×' : '△'} ${station.affected} affected` : '✓ Operational'}
-                  </div>
-                  <div class="station-details">
-                    {station.agentsTotal === null ? '—' : `${station.agentsLive ?? 0} / ${station.agentsTotal}`} agents reporting<br />{station.freshness}
-                  </div>
-                </div>
-              </div>
-            {/each}
-          </div>
-          <div class="region-foot"><span>Regions report independently to global · no inter-region connection</span><span>{regionTree ? 'Region tree · refreshed every minute' : 'Region health unavailable'}</span></div>
-        {:else}
-          <div class="empty">Regional stations appear once agents report from a region.</div>
-        {/if}
-      </section>
-
-      <section class="panel" aria-labelledby="monitors-title" bind:this={monitorsPanel}>
+      <section class="panel" aria-labelledby="monitors-title" tabindex="-1" bind:this={monitorsPanel}>
         <div class="panel-head">
           <div class="panel-heading"><h2 id="monitors-title">Monitor health</h2><span class="counter">{totalChecks}</span></div>
           <button class="text-link" onclick={() => onPanel('checks')}>All monitors ↗</button>
@@ -524,6 +539,9 @@
             <input bind:value={query} placeholder="Filter monitors…" type="search" />
           </label>
         </div>
+        {#if stripsFetchFailed}
+          <div class="state-notice history-notice">Uptime history could not be refreshed. Showing last available history, if any. <button class="text-link inline" onclick={() => void loadStrips(true)}>Retry history</button></div>
+        {/if}
         <div class="monitor-head" aria-hidden="true"><span>Monitor</span><span>Current state</span><span class="right">Response</span><span class="right">24h uptime</span></div>
         {#if loading}
           <div class="empty">Loading current monitor states…</div>
@@ -558,6 +576,50 @@
           <span class="legend"><span><i></i>Up</span><span><i class="fail"></i>Failure</span><span><i class="degr"></i>Degraded</span><span><i class="missing"></i>No data</span></span>
         </div>
       </section>
+
+      <section class="panel" aria-labelledby="regions-title">
+        <div class="panel-head">
+          <div class="panel-heading"><h2 id="regions-title">Regions</h2><span class="counter">{stations.length}</span></div>
+          <button class="text-link" onclick={() => onPanel('region-tree')}>View regions ↗</button>
+        </div>
+        {#if regionFetchFailed}
+          <div class="state-notice">Regional health could not be refreshed{regionTree ? '; showing the last available report.' : '.'} <button class="text-link inline" onclick={() => void loadConnectivity()}>Retry</button></div>
+        {/if}
+        {#if regionTree?.unavailable_regions?.length}
+          <div class="state-notice">Some regional details could not be refreshed: {regionTree.unavailable_regions.join(', ')}. Cached states may be shown. <button class="text-link inline" onclick={() => void loadConnectivity()}>Retry</button></div>
+        {/if}
+        {#if stations.length}
+          <div class="stations">
+            {#each stations as station (station.name)}
+              <div class="station">
+                <span class="station-flag" aria-hidden="true">{regionFlag(station.name) ?? '◎'}</span>
+                <div class="station-identity">
+                  <div class="station-name mono-text">{station.name}</div>
+                  <div class="station-location">{station.location}</div>
+                </div>
+                <div class="station-service">
+                  <span class="station-label">Services</span>
+                  <span class="station-state {station.failing ? 'bad' : station.affected ? 'warn' : station.unknownOnly || station.hasUnknown ? 'quiet' : 'good'}">
+                    {station.affected ? `${station.failing ? '×' : '△'} ${station.affected} affected` : station.unknownOnly ? '○ Unknown' : station.hasUnknown ? '○ Some unknown' : '✓ Operational'}
+                  </span>
+                  {#if station.affected && station.hasUnknown}<span class="station-label">Some monitor states unknown</span>{/if}
+                </div>
+                <div class="station-agents">
+                  <span class="station-label">Agents reporting{agentsFetchFailed && liveAgents?.some((agent) => agent.region === station.name) ? ' · last known' : ''}</span>
+                  <span class:warn={station.agentsTotal !== null && station.agentsLive !== null && station.agentsLive < station.agentsTotal}>{station.agentsTotal === null || station.agentsLive === null ? 'Unknown' : `${station.agentsLive} of ${station.agentsTotal}`}</span>
+                  {#if station.agentsTotal !== null && station.agentsTotal > 0 && station.agentsLive !== null}
+                    <span class="station-coverage" aria-hidden="true"><span class:incomplete={station.agentsLive < station.agentsTotal} style:width={`${Math.min(100, Math.max(0, station.agentsLive / station.agentsTotal * 100))}%`}></span></span>
+                  {/if}
+                </div>
+                <div class="station-freshness">{regionTree?.unavailable_regions?.includes(station.name) ? 'Regional detail unavailable' : station.freshness}</div>
+              </div>
+            {/each}
+          </div>
+          <div class="region-foot">{regionFetchFailed ? 'Latest region refresh failed' : regionTree?.unavailable_regions?.length ? 'Regional detail is incomplete' : regionTree ? 'Region health refreshed every minute' : 'Region health unavailable'}</div>
+        {:else}
+          <div class="empty">{regionFetchFailed ? 'Regional health is unavailable. Check connectivity and try again.' : 'Regions appear once agents report from a region.'}</div>
+        {/if}
+      </section>
     </div>
 
     <div class="secondary-column">
@@ -576,6 +638,8 @@
               <div class="action">{item.action}</div>
             </button>
           {/each}
+        {:else if !agentsFetchResolved}
+          <div class="empty">Checking agent and assignment health…</div>
         {:else}
           <div class="empty"><span class="good">✓ Nothing needs attention</span><br />No failing monitors, stale agents, or unassigned checks.</div>
         {/if}
@@ -589,7 +653,7 @@
         <div class="fleet-content">
           <div class="fleet-line">
             <span>Probe agents</span>
-            <span class={!liveAgents ? 'quiet' : staleAgents.length ? 'warn' : 'good'}>{liveAgents ? `${onlineAgents} / ${liveAgents.length} online` : 'Unknown'}</span>
+            <span class={!liveAgents || agentsFetchFailed ? 'quiet' : staleAgents.length ? 'warn' : 'good'}>{!liveAgents ? 'Unknown' : agentsFetchFailed ? `Last known · ${onlineAgents} / ${liveAgents.length} online` : `${onlineAgents} / ${liveAgents.length} online`}</span>
           </div>
           {#if liveAgents?.length}
             {@const count = Math.min(SEGMENTS, liveAgents.length)}
@@ -597,7 +661,7 @@
             <div class="fleet-segments" aria-hidden="true">{#each Array.from({ length: count }, (_, index) => index) as index (index)}<span class:stale={index >= online}></span>{/each}</div>
           {/if}
           <p class="fleet-note">
-            {#if !liveAgents}{connectivityError ? 'Agent connectivity could not be loaded.' : 'Checking agent connectivity…'}{:else if !liveAgents.length}No agents have reported yet.{:else if staleAgents.length}{staleAgents.length} stale · {staleAgents.slice(0, 2).map((agent) => agent.agent_id).join(', ')}{staleAgents.length > 2 ? '…' : ''}{:else}All agents are reporting.{/if}
+            {#if agentsFetchFailed}Agent data refresh failed. {liveAgents ? 'Showing last known data; current connectivity is unknown.' : 'Current connectivity is unknown.'}{:else if !liveAgents}{connectivityError ? 'Agent connectivity could not be loaded.' : 'Checking agent connectivity…'}{:else if !liveAgents.length}No agents have reported yet.{:else if staleAgents.length}{staleAgents.length} stale · {staleAgents.slice(0, 2).map((agent) => agent.agent_id).join(', ')}{staleAgents.length > 2 ? '…' : ''}{:else}All agents are reporting.{/if}
           </p>
           <div class="fleet-divider"></div>
           <div class="fleet-line">
@@ -672,7 +736,8 @@
     background-color: var(--hover);
   }
   button:focus-visible,
-  input:focus-visible {
+  input:focus-visible,
+  .panel:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: 3px;
   }
@@ -711,16 +776,6 @@
     z-index: 2;
     max-width: 68%;
     padding-bottom: 6px;
-  }
-  .hero-kicker {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 15px;
-    font-size: 11px;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    color: var(--muted);
   }
   .hero h1 {
     font-size: 32px;
@@ -925,72 +980,32 @@
     font-size: 11px;
     color: var(--quiet);
   }
-  .region-meta {
-    padding: 12px 18px 0;
-    font-size: 10px;
-    color: var(--muted);
-    display: flex;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .stations {
-    display: grid;
-    grid-template-columns: repeat(var(--stations, 3), minmax(0, 1fr));
-    padding: 19px 18px 17px;
-    gap: 16px;
-    position: relative;
-  }
-  /* Regions are siblings reporting to global, not peers in a network chain.
-     Never draw a line through unrelated regional station nodes. */
+  .stations { padding: 0 18px; }
   .station {
-    min-width: 0;
-    position: relative;
-  }
-  .station-beacon {
-    width: 26px;
-    height: 26px;
     display: grid;
-    place-items: center;
-    background: var(--panel);
-    border: 1px solid #385d59;
-    border-radius: 50%;
-    color: var(--green);
-    margin-bottom: 12px;
-  }
-  .station.affected .station-beacon {
-    color: var(--amber);
-    border-color: #6d5437;
-  }
-  .station.unknown .station-beacon {
-    color: var(--quiet);
-    border-color: var(--border);
-  }
-  .station-name {
+    grid-template-columns: 32px minmax(90px, 1.2fr) minmax(105px, 1fr) minmax(100px, 1fr);
+    gap: 4px 12px;
+    align-items: center;
+    min-width: 0;
+    padding: 15px 0;
     font-size: 12px;
-    font-weight: 600;
   }
-  .station-location {
-    font-size: 10px;
-    color: var(--quiet);
-    margin-top: 1px;
-  }
-  .station-state {
-    font-size: 11px;
-    margin: 9px 0 6px;
-  }
-  .station-details {
-    font-size: 10px;
-    color: var(--muted);
-    line-height: 1.9;
-  }
-  .station button {
-    padding: 0;
-    text-align: left;
-  }
-  .station button:hover {
-    background: none;
-    color: var(--focus);
-  }
+  .station + .station { border-top: 1px solid var(--border); }
+  .station-flag { display: grid; place-items: center; width: 32px; height: 32px; font-size: 19px; line-height: 1; color: #55cae1; }
+  .station-identity { min-width: 0; }
+  .station-name { font-weight: 600; overflow-wrap: anywhere; }
+  .station-location, .station-freshness { font-size: 11px; color: var(--muted); }
+  .station-location { margin-top: 3px; }
+  .station-service, .station-agents { display: grid; gap: 5px; min-width: 0; justify-items: start; }
+  .station-label { color: var(--muted); font-size: 10px; }
+  .station-state { display: inline-flex; align-items: center; padding: 4px 8px; border: 1px solid #29483f; border-radius: 5px; background: #17312b; line-height: 1.2; }
+  .station-state.bad { background: #3a222b; border-color: #653943; }
+  .station-state.warn { background: #342b1d; border-color: #695332; }
+  .station-state.quiet { background: #1c2b38; border-color: #344554; }
+  .station-coverage { display: block; width: min(100%, 92px); height: 4px; overflow: hidden; border-radius: 2px; background: #344351; }
+  .station-coverage > span { display: block; height: 100%; border-radius: inherit; background: #59bc9f; }
+  .station-coverage > span.incomplete { background: #e0a75d; }
+  .station-freshness { grid-column: 2 / -1; margin-top: 2px; }
   .region-foot {
     border-top: 1px solid var(--border);
     padding: 9px 18px;
@@ -1332,28 +1347,6 @@
     .incident-bottom {
       margin-top: 6px;
     }
-    .stations {
-      padding: 14px 18px 12px;
-      gap: 14px;
-    }
-    .stations:before {
-      top: 27px;
-    }
-    .station-beacon {
-      margin-bottom: 6px;
-    }
-    .station-location {
-      line-height: 1.3;
-    }
-    .station-state {
-      margin: 6px 0 3px;
-    }
-    .station-details {
-      line-height: 1.6;
-    }
-    .region-meta {
-      padding-top: 8px;
-    }
     .region-foot {
       padding: 7px 18px;
     }
@@ -1460,38 +1453,9 @@
     .event {
       border-bottom: 1px solid var(--border);
     }
-    .stations {
-      grid-template-columns: 1fr;
-      padding: 8px 18px;
-      gap: 0;
-    }
-    .stations:before {
-      display: none;
-    }
-    .station {
-      display: grid;
-      grid-template-columns: 28px 1fr 1fr;
-      gap: 10px;
-      padding: 14px 0;
-      align-items: start;
-    }
-    .station + .station {
-      border-top: 1px solid var(--border);
-    }
-    .station-beacon {
-      margin-top: 2px;
-    }
-    .station-state {
-      margin: 0 0 4px;
-    }
-    .station-summary {
-      grid-column: 3;
-    }
-    .region-meta,
-    .region-foot {
-      flex-direction: column;
-      gap: 2px;
-    }
+    .station { grid-template-columns: 32px minmax(0, 1fr) minmax(0, 1fr); gap: 10px 12px; align-items: start; }
+    .station-service { grid-column: 2; }
+    .station-freshness { grid-column: 2 / -1; margin-top: 0; }
     .panel-head {
       padding: 12px 16px;
     }

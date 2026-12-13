@@ -16,7 +16,8 @@ describe('regionFlag', () => {
   });
 
   it('never guesses a country for custom deployment regions', () => {
-    expect(regionFlag('eu-west')).toBeNull();
+    expect(regionFlag('eu-west')).toBe('🇪🇺');
+    expect(regionFlag(' EU ')).toBe('🇪🇺');
     expect(regionFlag('gcp-us-west-1')).toBeNull();
     expect(regionFlag('prod-us')).toBeNull();
     expect(regionFlag('-us')).toBeNull();
