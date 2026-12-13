@@ -74,7 +74,7 @@ cargo-build: ## Build the binary natively with cargo
 
 .PHONY: test
 test: ## Run Rust tests
-	@scripts/ci-test.sh --locked $(ARGS)
+	@scripts/ci-test.sh $(ARGS)
 
 .PHONY: lint
 lint: ## Run clippy with warnings denied
