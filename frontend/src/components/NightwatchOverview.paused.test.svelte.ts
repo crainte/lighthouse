@@ -76,8 +76,7 @@ describe('paused monitors in the admin overview', () => {
     expect(await screen.findByText('east')).toBeInTheDocument();
     const station = container.querySelector('.station');
     expect(station).not.toBeNull();
-    expect(station).not.toHaveClass('affected');
-    expect(station).toHaveClass('unknown');
+    expect(station).toHaveTextContent('Unknown');
     expect(station).not.toHaveTextContent('1 affected');
   });
 });

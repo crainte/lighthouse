@@ -31,7 +31,11 @@
   let preferences = $state<SeasonalPreferences>({ ...DEFAULT_SEASONAL_PREFERENCES });
   let currentDate = $state(new Date());
   let reducedMotion = $state(false);
+  let beamEnabled = $state(true);
+  const beamStorageKey = 'lightkeeper-lighthouse-beam-v1';
   let visible = $state(true);
+  let inViewport = $state(true);
+  let photoLandscape = $state<HTMLDivElement | null>(null);
   let settingsOpen = $state(false);
   let settingsButton = $state<HTMLButtonElement | null>(null);
   let settingsPanel = $state<HTMLDivElement | null>(null);
@@ -95,6 +99,11 @@
     else saveSeasonalPreferences(localStorage, next);
   }
 
+  function setBeamEnabled(enabled: boolean) {
+    beamEnabled = enabled;
+    try { localStorage.setItem(beamStorageKey, enabled ? 'on' : 'off'); } catch { /* Keep the setting for this session. */ }
+  }
+
   function setMode(mode: SeasonalMode) {
     persist({ ...effectivePreferences, mode });
   }
@@ -113,6 +122,7 @@
     leaves = Array.from({ length: 18 }, (_, id) => leafParticle(id));
     snowflakes = Array.from({ length: 42 }, (_, id) => snowParticle(id));
     preferences = loadSeasonalPreferences(localStorage);
+    try { beamEnabled = localStorage.getItem(beamStorageKey) !== 'off'; } catch { /* Default to the enabled beam. */ }
     currentDate = new Date();
     visible = document.visibilityState === 'visible';
     const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -143,6 +153,10 @@
     document.addEventListener('pointerdown', handlePointer);
     document.addEventListener('keydown', handleKey);
     motion.addEventListener('change', handleMotion);
+    const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(([entry]) => {
+      inViewport = entry.isIntersecting;
+    });
+    if (photoLandscape) observer?.observe(photoLandscape);
     const nextDay = new Date(currentDate.getFullYear(), currentDate.getMonth(), currentDate.getDate() + 1);
     dateTimer = window.setTimeout(refreshDate, nextDay.getTime() - currentDate.getTime() + 1000);
 
@@ -152,12 +166,16 @@
       document.removeEventListener('pointerdown', handlePointer);
       document.removeEventListener('keydown', handleKey);
       motion.removeEventListener('change', handleMotion);
+      observer?.disconnect();
     };
   });
 </script>
 
 <div
   class="photo-landscape {health}"
+  bind:this={photoLandscape}
+  class:beam-playing={beamEnabled && ambientMotion && inViewport}
+  class:beam-disabled={!beamEnabled}
   class:recovering
   class:fall={activeSeason === 'fall'}
   class:winter={activeSeason === 'winter'}
@@ -167,7 +185,28 @@
   data-season={activeSeason ?? 'off'}
   aria-hidden="true"
 >
-  <img src={sceneImage} alt="" />
+  <svg class="photo-scene" viewBox="0 0 2172 724" preserveAspectRatio="xMaxYMid slice" focusable="false">
+    <defs>
+      <linearGradient id="photo-beam-light" x1="1" y1="0" x2="0" y2="0">
+        <stop stop-color="#fff0c4" stop-opacity=".42" />
+        <stop offset=".38" stop-color="#f8dfaf" stop-opacity=".16" />
+        <stop offset="1" stop-color="#f8dfaf" stop-opacity="0" />
+      </linearGradient>
+      <filter id="photo-beam-soften" x="-10%" y="-30%" width="120%" height="160%">
+        <feGaussianBlur stdDeviation="8" />
+      </filter>
+      <radialGradient id="photo-warning-glow">
+        <stop stop-color="#ffd9d7" stop-opacity=".95" />
+        <stop offset=".16" stop-color="#ee8389" stop-opacity=".8" />
+        <stop offset="1" stop-color="#ee8389" stop-opacity="0" />
+      </radialGradient>
+    </defs>
+    <image href={sceneImage} width="2172" height="724" />
+    <g class="photo-beam">
+      <path d="M1781 238 Q1440 175 840 98 L840 318 Q1440 258 1781 238Z" fill="url(#photo-beam-light)" filter="url(#photo-beam-soften)" />
+    </g>
+    <circle class="photo-warning" cx="1781" cy="238" r="42" fill="url(#photo-warning-glow)" />
+  </svg>
   <div class="photo-tint"></div>
 </div>
 
@@ -196,7 +235,6 @@
     <linearGradient id="lighthouse-stone"><stop stop-color="#233e49"/><stop offset=".45" stop-color="#6c7b7b"/><stop offset=".6" stop-color="#344d57"/><stop offset="1" stop-color="#152a35"/></linearGradient>
     <radialGradient id="lighthouse-amber"><stop stop-color="#e7b66b" stop-opacity=".2"/><stop offset="1" stop-color="#8a5f2a" stop-opacity="0"/></radialGradient>
     <radialGradient id="lighthouse-storm"><stop stop-color="#ee8389" stop-opacity=".13"/><stop offset="1" stop-color="#5b2733" stop-opacity="0"/></radialGradient>
-    <radialGradient id="lighthouse-warning"><stop stop-color="#ffd0cf" stop-opacity=".95"/><stop offset=".18" stop-color="#ee8389" stop-opacity=".7"/><stop offset="1" stop-color="#ee8389" stop-opacity="0"/></radialGradient>
     <linearGradient id="lighthouse-fog"><stop stop-color="#74a8aa" stop-opacity="0"/><stop offset=".6" stop-color="#74a8aa" stop-opacity=".12"/><stop offset="1" stop-color="#74a8aa" stop-opacity="0"/></linearGradient>
   </defs>
 
@@ -255,7 +293,6 @@
     <ellipse class="air calm-air" cx="578" cy="140" rx="280" ry="180" fill="url(#lighthouse-air)"/>
     <ellipse class="air amber-air" cx="590" cy="120" rx="300" ry="170" fill="url(#lighthouse-amber)"/>
     <ellipse class="air storm-air" cx="590" cy="125" rx="320" ry="175" fill="url(#lighthouse-storm)"/>
-    <g class="warning"><circle cx="590" cy="56" r="16" fill="url(#lighthouse-warning)"/><circle cx="590" cy="56" r="1.7" fill="#ffd9d7"/></g>
   </g>
 </svg>
 
@@ -287,18 +324,34 @@
         {/each}
       </div>
     {/if}
+    <label class="beam-setting">
+      <span><strong>Lighthouse beam</strong><small>Animate the light across the sky</small></span>
+      <input type="checkbox" checked={beamEnabled} onchange={(event) => setBeamEnabled(event.currentTarget.checked)} />
+    </label>
   </div>
 {/if}
 
 <style>
   .photo-landscape { position: absolute; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; background: #07111c; }
-  .photo-landscape img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 50% 50%; filter: saturate(.9) contrast(1.03) brightness(.84); }
+  .photo-scene { position: absolute; inset: 0; width: 100%; height: 100%; filter: saturate(.9) contrast(1.03) brightness(.84); }
+  /* Experimental ambient beam: the photo and light share the same coordinates. */
+  .photo-beam { transform-origin: 1781px 238px; opacity: 0; animation: photo-beam-sweep 12s ease-in-out infinite; animation-play-state: paused; }
+  .beam-playing .photo-beam { animation-play-state: running; }
+  .beam-disabled .photo-beam { display: none; }
+  @keyframes photo-beam-sweep {
+    0%, 100% { transform: scaleX(.08) rotate(-2deg); opacity: 0; }
+    20% { opacity: .7; }
+    50% { transform: scaleX(1) rotate(2deg); opacity: .8; }
+    80% { opacity: .7; }
+  }
+  .photo-warning { opacity: 0; transition: opacity 1.6s ease; }
+  .photo-landscape.down .photo-warning { opacity: 1; }
   .photo-landscape::before { content: ''; position: absolute; z-index: 1; inset: 0; background: linear-gradient(90deg, #07111c 0%, #07111cf5 27%, #07111c9c 43%, transparent 68%); }
   .photo-landscape::after { content: ''; position: absolute; z-index: 1; inset: 0; box-shadow: inset 0 0 48px #030a12cc; }
   .photo-tint { position: absolute; z-index: 2; inset: 0; opacity: 0; transition: opacity 1.2s ease; }
   .photo-landscape.degraded .photo-tint { opacity: 1; background: linear-gradient(90deg, transparent 44%, #7b501733); }
   .photo-landscape.down .photo-tint { opacity: 1; background: linear-gradient(90deg, transparent 38%, #8d26384d); }
-  .photo-landscape.unknown img { filter: saturate(.5) contrast(1.02) brightness(.68); }
+  .photo-landscape.unknown .photo-scene { filter: saturate(.5) contrast(1.02) brightness(.68); }
   .photo-landscape.recovering .photo-tint { animation: photo-recover 2.6s ease-out; background: #83d8c11f; }
   @keyframes photo-recover { 0%, 100% { opacity: 0; } 38% { opacity: 1; } }
   .landscape { position: absolute; inset: 0 0 0 auto; display: block; width: 65%; height: 100%; z-index: 1; mask-image: linear-gradient(90deg, transparent, #000 24%); pointer-events: none; }
@@ -306,13 +359,13 @@
   .season-wash, .fall-accent, .spring-accent, .winter-snow, .leaves, .snowfall { opacity: 0; }
   .fall .fall-wash, .fall .fall-accent, .winter .winter-wash, .winter .winter-snow, .spring .spring-wash, .spring .spring-accent, .summer .summer-wash { opacity: 1; }
   .summer .fog { opacity: .72; }
-  .air, .warning { transition: opacity 1.6s ease; }
-  .amber-air, .storm-air, .warning { opacity: 0; }
+  .air { transition: opacity 1.6s ease; }
+  .amber-air, .storm-air { opacity: 0; }
   .degraded .calm-air { opacity: .55; }
   .degraded .amber-air { opacity: 1; }
   .down .calm-air { opacity: .45; }
   .down .amber-air { opacity: .35; }
-  .down .storm-air, .down .warning { opacity: 1; }
+  .down .storm-air { opacity: 1; }
   .unknown .calm-air { opacity: .5; }
   .fall.ambient .leaves, .winter.ambient .snowfall { opacity: 1; }
   .leaf, .snow { transform-box: fill-box; transform-origin: center; opacity: 0; }
@@ -349,20 +402,24 @@
   .segmented button, .season-grid button { min-height: 32px; border: 1px solid #26394a; border-radius: 5px; background: #101d2a; color: #9fafbd; font-size: 11px; }
   .segmented button.active, .season-grid button.active { border-color: #416d69; background: #14302f; color: #b5e7db; }
   .atmosphere-panel p { margin: 8px 1px 0; }
+  .beam-setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 15px; padding-top: 13px; border-top: 1px solid #2a3d4d; cursor: pointer; }
+  .beam-setting strong, .beam-setting small { display: block; }
+  .beam-setting small { margin-top: 4px; color: #9fafbd; font-size: 11px; }
+  .beam-setting input { width: 18px; height: 18px; flex: none; accent-color: #78c7b7; }
+  .beam-setting input:focus-visible { outline: 2px solid #78c7b7; outline-offset: 3px; }
   .setting-label { margin: 13px 0 7px; color: #9fafbd; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
   @media (min-width: 1600px) { .landscape { width: 60%; } }
   @media (max-width: 1150px) { .landscape { width: 80%; } }
   @media (max-width: 767px) {
-    .photo-landscape { opacity: .62; }
-    .photo-landscape img { inset: 0; width: 100%; height: 100%; object-position: 72% center; }
-    .photo-landscape::before { background: linear-gradient(90deg, #07111cf5 0%, #07111cb8 52%, transparent 100%); }
-    .landscape { width: 100%; right: -70px; opacity: .45; }
+    .photo-scene { inset: -20% -55px auto auto; width: 140%; height: 140%; }
+    .photo-landscape::before { background: linear-gradient(90deg, #07111cf5 0%, #07111cd9 45%, transparent 100%); }
+    .landscape { width: 100%; right: 0; opacity: .45; }
     .atmosphere-trigger { top: 8px; right: 0; width: 44px; height: 44px; }
     .atmosphere-panel { top: 52px; right: 0; width: min(260px, calc(100vw - 48px)); }
     .segmented button, .season-grid button { min-height: 44px; }
   }
   @media (prefers-reduced-motion: reduce) {
-    .leaf, .snow { animation: none; }
-    .air, .warning { transition: none; }
+    .leaf, .snow, .photo-beam { animation: none; }
+    .air, .photo-warning { transition: none; }
   }
 </style>
