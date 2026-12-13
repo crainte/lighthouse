@@ -980,7 +980,7 @@
           {:else if panel === 'results'}
             <ProbeResultsAdmin onopen={openCheckEditor} onexpired={onExpired} />
           {:else if panel === 'region-tree'}
-            <RegionTreeAdmin onexpired={onExpired} />
+            <RegionTreeAdmin onexpired={onExpired} {nodeMode} />
           {:else if panel === 'alerts'}
             <AlertsList {alerts} {checks} onOpenIncident={openIncidentEditor} />
           {:else if panel === 'incidents'}

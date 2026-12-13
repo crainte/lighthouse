@@ -59,25 +59,21 @@ afterEach(() => {
 describe('component render smoke', () => {
   const noop = () => {};
 
-  it('bounds a 10k-check policy preview and does not treat omitted children as silent', async () => {
+  it('does not claim a check impact prediction without policy provenance', async () => {
     const policy = { degraded_when: 'any', down_when: 'all' };
     vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(JSON.stringify(
       url.includes('rollup-policies') ? { policies: [] } : { checks: Array.from({ length: 10000 }, (_, i) => ({ check_id: `check-${i}`, state: 'up', effective_policy: policy, regions: [{ region: 'us', state: 'up', effective_policy: policy, zones: [] }] })) },
     ), { headers: { 'content-type': 'application/json' } })));
     const { container } = render(RegionTreeAdmin, { props: { onexpired: noop } });
-    await fireEvent.click(await screen.findByRole('button', { name: /region\s*us\s*Edit policy/i }));
-    expect(screen.getByText(/Child details unavailable for 10000 checks/)).toBeInTheDocument();
-    expect(container.querySelectorAll('.preview-row')).toHaveLength(25);
-    expect(screen.queryByText(/0 zones reporting/)).not.toBeInTheDocument();
-    expect(screen.getByText(/0 projected changes/)).toBeInTheDocument();
-    await fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-    expect(screen.getByText('check-25')).toBeInTheDocument();
-    await fireEvent.input(screen.getByRole('searchbox', { name: 'Search policy preview' }), { target: { value: 'check-9999' } });
-    expect(container.querySelectorAll('.preview-row')).toHaveLength(1);
-    expect(screen.getByText('check-9999')).toBeInTheDocument();
+    await fireEvent.click(await screen.findByRole('button', { name: /us\s*default\s*Edit policy/i }));
+    expect(screen.getByText(/No checks can be evaluated/)).toBeInTheDocument();
+    expect(container.querySelectorAll('.impact-row')).toHaveLength(25);
+    expect(screen.getAllByText('Impact unavailable')).toHaveLength(25);
+    await fireEvent.input(screen.getByLabelText('Search check impact'), { target: { value: 'check-9999' } });
+    expect(container.querySelectorAll('.impact-row')).toHaveLength(1);
   });
 
-  it('draws location policies as a tree whose branches show who owns whom', async () => {
+  it('groups locations and identifies each zone by its region', async () => {
     const policy = { degraded_when: 'any', down_when: 'all' };
     const zone = (name: string, agents: string[]) => ({
       zone: name,
@@ -101,30 +97,12 @@ describe('component render smoke', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(JSON.stringify(
       url.includes('rollup-policies') ? { policies: [] } : tree,
     ), { headers: { 'content-type': 'application/json' } })));
-    const { container } = render(RegionTreeAdmin, { props: { onexpired: noop } });
-    await screen.findByRole('tree');
-    // Each row's indentation columns, as tree(1) would print them.
-    const glyph: Record<string, string> = { pass: '│', blank: ' ', branch: '├', last: '└' };
-    const drawn = [...container.querySelectorAll('[role="treeitem"]')].map((row) => {
-      const segs = [...row.querySelectorAll('.tree-seg')].map(
-        (s) => glyph[[...s.classList].find((c) => c in glyph)!],
-      );
-      return `${row.getAttribute('aria-level')} ${segs.join('')}`;
-    });
-    expect(drawn).toEqual([
-      '1 ', //       Global
-      '2 ├', //      tw
-      '3 │└', //     tw-1
-      '4 │ └', //    a-tw
-      '2 └', //      us
-      '3  └', //     us-1
-      '4   ├', //    a-1
-      '4   └', //    a-2
-    ]);
-
-    await fireEvent.click(screen.getByRole('button', { name: 'Collapse us' }));
-    expect(container.querySelectorAll('[role="treeitem"]')).toHaveLength(5);
-    expect(screen.getByRole('button', { name: 'Expand us' })).toHaveAttribute('aria-expanded', 'false');
+    render(RegionTreeAdmin, { props: { onexpired: noop } });
+    const zones = await screen.findByRole('region', { name: 'Zones' });
+    expect(zones).toHaveTextContent('tw / tw-1');
+    expect(zones).toHaveTextContent('us / us-1');
+    expect(screen.queryByText('a-tw')).not.toBeInTheDocument();
+    expect(screen.queryByRole('tree')).not.toBeInTheDocument();
   });
 
   it('shows regional coordinator rosters, build skew, and which coordinator an agent polls', async () => {
@@ -175,15 +153,18 @@ describe('component render smoke', () => {
       url.includes('rollup-policies') ? { policies: [] } : { checks: [] },
     ), { headers: { 'content-type': 'application/json' } })));
     render(RegionTreeAdmin, { props: { onexpired: noop } });
-    await fireEvent.click(await screen.findByRole('button', { name: /Zone state/ }));
-    const result = () => screen.getByText('Resulting state').nextElementSibling;
-    expect(result()).toHaveTextContent('up');
-    for (const n of [1, 2, 4]) {
-      await fireEvent.click(screen.getByRole('button', { name: new RegExp(`agent ${n}: up`) }));
-      await fireEvent.click(screen.getByRole('button', { name: new RegExp(`agent ${n}: degraded`) }));
-    }
-    await fireEvent.click(screen.getByRole('button', { name: /agent 3: degraded/ }));
+    await fireEvent.click(await screen.findByRole('button', { name: /Global.*Edit policy/ }));
+    const result = () => screen.getByText('Example result').nextElementSibling;
+    expect(result()).toHaveTextContent('degraded');
+    await fireEvent.change(screen.getByLabelText('Down when'), { target: { value: 'any' } });
     expect(result()).toHaveTextContent('down');
+    await fireEvent.input(screen.getByLabelText('Example down region count'), { target: { value: '0' } });
+    expect(result()).toHaveTextContent('degraded');
+    await fireEvent.input(screen.getByLabelText('Example up region count'), { target: { value: '50' } });
+    expect(result()).toHaveTextContent('degraded');
+    await fireEvent.input(screen.getByLabelText('Example up region count'), { target: { value: '-1' } });
+    expect(result()).toHaveTextContent('Unavailable');
+    expect(screen.getByText(/Enter whole numbers from 0/)).toBeInTheDocument();
   });
 
   it('decommissions a peer coordinator only after confirmation', async () => {
@@ -207,7 +188,7 @@ describe('component render smoke', () => {
 
   it('copies the full region key once, never the credential ID, and confirms removal', async () => {
     const region = { name: 'tw', credential_id: 'wac_1', created_at: 0, endpoints: [], attached: false, stale: true, age_ms: -1, check_count: 0 };
-    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => new Response(JSON.stringify(
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => new Response(JSON.stringify(
       init?.method === 'POST' ? { region: 'eu', credential_id: 'wac_2', token: 'wac_2.secret' }
         : init?.method === 'DELETE' ? { removed: 'tw', checks_updated: 1 }
         : { regions: [region] },

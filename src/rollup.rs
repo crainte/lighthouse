@@ -70,14 +70,14 @@ impl Threshold {
         }
         match self {
             Threshold::Any => k >= 1,
-            Threshold::Majority => k * 2 > n,
+            Threshold::Majority => k > n / 2,
             Threshold::All => k == n,
             // Clamped into `1..=n`: a quorum of 3 configured against a fleet
             // that has since shrunk to two agents degrades to "both" rather
             // than becoming permanently unsatisfiable, which would silently
             // disable alerting on that node.
             Threshold::Quorum(q) => {
-                let q = (*q).clamp(1, n as u32) as usize;
+                let q = (*q as usize).clamp(1, n);
                 k >= q
             }
         }
@@ -85,12 +85,12 @@ impl Threshold {
 
     /// Ordering by how hard each is to satisfy at a given fleet size, used to
     /// validate that a node cannot be Down without also being Degraded.
-    fn strictness(&self, n: usize) -> usize {
+    fn strictness(&self, n: u64) -> u64 {
         match self {
             Threshold::Any => 1,
             Threshold::Majority => n / 2 + 1,
             Threshold::All => n,
-            Threshold::Quorum(q) => (*q).clamp(1, n as u32) as usize,
+            Threshold::Quorum(q) => u64::from(*q).clamp(1, n),
         }
     }
 }
@@ -138,9 +138,8 @@ impl RollupPolicy {
     /// could be Down without ever having been Degraded — the state machine
     /// would skip an edge the alerting code assumes exists.
     ///
-    /// Checked across a range of plausible fleet sizes rather than one, because
-    /// `Majority` and `Quorum` change places as `n` moves and a policy that is
-    /// coherent for three agents and incoherent for two is still a bug.
+    /// Checks a constant number of boundary fleet sizes, sufficient to establish
+    /// the ordering for all sizes without iterating up to a configured quorum.
     pub fn validate(&self) -> Result<(), String> {
         if let Threshold::Quorum(0) = self.degraded_when {
             return Err("degraded_when quorum must be at least 1".into());
@@ -148,7 +147,16 @@ impl RollupPolicy {
         if let Threshold::Quorum(0) = self.down_when {
             return Err("down_when quorum must be at least 1".into());
         }
-        for n in 1..=9usize {
+        // Any/majority/all mismatches appear by n=3. For down quorum q,
+        // q+1 detects all or a larger quorum, and 2q detects majority.
+        // The remaining pairings are always ordered. Use u64 so even a
+        // maximal u32 quorum has representable boundary witnesses.
+        let mut candidates = vec![2_u64, 3];
+        if let Threshold::Quorum(q) = self.down_when {
+            let q = u64::from(q);
+            candidates.extend([q + 1, 2 * q]);
+        }
+        for n in candidates {
             if self.down_when.strictness(n) < self.degraded_when.strictness(n) {
                 return Err(format!(
                     "down_when ({}) is easier to satisfy than degraded_when ({}) \
@@ -396,6 +404,53 @@ mod tests {
         assert!(RollupPolicy::new(Threshold::All, Threshold::All)
             .validate()
             .is_ok());
+    }
+
+    #[test]
+    fn validation_covers_large_quorum_boundaries() {
+        let max = u32::MAX;
+        let all = RollupPolicy::new(Threshold::All, Threshold::Quorum(10));
+        assert!(all.validate().unwrap_err().contains("11 children"));
+        let majority = RollupPolicy::new(Threshold::Majority, Threshold::Quorum(max));
+        assert!(majority
+            .validate()
+            .unwrap_err()
+            .contains("8589934590 children"));
+        let quorums = RollupPolicy::new(Threshold::Quorum(max), Threshold::Quorum(max - 1));
+        assert!(quorums
+            .validate()
+            .unwrap_err()
+            .contains("4294967295 children"));
+        assert!(
+            RollupPolicy::new(Threshold::Quorum(max), Threshold::Quorum(max))
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn validation_matches_exhaustive_small_threshold_pairings() {
+        let mut thresholds = vec![Threshold::Any, Threshold::Majority, Threshold::All];
+        thresholds.extend((1..=20).map(Threshold::Quorum));
+        for &degraded in &thresholds {
+            for &down in &thresholds {
+                let invalid = (1..=100).any(|n| down.strictness(n) < degraded.strictness(n));
+                assert_eq!(
+                    RollupPolicy::new(degraded, down).validate().is_err(),
+                    invalid,
+                    "degraded={degraded:?}, down={down:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn thresholds_support_fleet_sizes_above_u32_max() {
+        let n = u32::MAX as usize + 1;
+        assert!(Threshold::Quorum(u32::MAX).satisfied(u32::MAX as usize, n));
+        assert!(!Threshold::Quorum(u32::MAX).satisfied(0, n));
+        assert!(Threshold::Majority.satisfied(usize::MAX, usize::MAX));
     }
 
     #[test]

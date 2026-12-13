@@ -6,7 +6,7 @@
 //! be selected by the rollup tree.
 
 use super::super::router::{error_response, internal_error, DeletedResponse};
-use super::super::{storage, Coordinator};
+use super::super::{rollup_tree::PolicySource, storage, Coordinator};
 use crate::http::{AdminJson, AdminSession};
 use crate::models::NodeState;
 use crate::rollup::RollupPolicy;
@@ -64,6 +64,8 @@ struct CheckTreeDto {
     name: String,
     state: NodeState,
     effective_policy: RollupPolicy,
+    effective_policy_source: PolicySource,
+    children_complete: bool,
     regions: Vec<RegionDto>,
 }
 
@@ -72,6 +74,8 @@ struct RegionDto {
     region: String,
     state: NodeState,
     effective_policy: RollupPolicy,
+    effective_policy_source: PolicySource,
+    children_complete: bool,
     zones: Vec<ZoneDto>,
 }
 
@@ -80,6 +84,8 @@ struct ZoneDto {
     zone: String,
     state: NodeState,
     effective_policy: RollupPolicy,
+    effective_policy_source: PolicySource,
+    children_complete: bool,
     agents: Vec<AgentStateDto>,
 }
 
@@ -110,6 +116,8 @@ pub(in crate::coordinator) async fn region_tree_handler(
                 name: meta.map_or_else(|| check_id.to_string(), |m| m.name.clone()),
                 state: tree.root,
                 effective_policy: tree.global_policy,
+                effective_policy_source: tree.global_policy_source,
+                children_complete: true,
                 regions: tree
                     .regions
                     .into_iter()
@@ -117,6 +125,8 @@ pub(in crate::coordinator) async fn region_tree_handler(
                         region: region.name,
                         state: region.state,
                         effective_policy: region.policy,
+                        effective_policy_source: region.policy_source,
+                        children_complete: true,
                         zones: region
                             .zones
                             .into_iter()
@@ -124,6 +134,8 @@ pub(in crate::coordinator) async fn region_tree_handler(
                                 zone: zone.name,
                                 state: zone.state,
                                 effective_policy: zone.policy,
+                                effective_policy_source: zone.policy_source,
+                                children_complete: true,
                                 agents: zone
                                     .agents
                                     .into_iter()
@@ -260,14 +272,20 @@ mod tests {
                 name: "api".into(),
                 state: NodeState::Unknown,
                 effective_policy: RollupPolicy::CHECK_DEFAULT,
+                effective_policy_source: PolicySource::BuiltInDefault,
+                children_complete: true,
                 regions: vec![RegionDto {
                     region: "eu".into(),
                     state: NodeState::Unknown,
                     effective_policy: RollupPolicy::REGION_DEFAULT,
+                    effective_policy_source: PolicySource::LocationOverride,
+                    children_complete: true,
                     zones: vec![ZoneDto {
                         zone: "a".into(),
                         state: NodeState::Unknown,
                         effective_policy: RollupPolicy::ZONE_DEFAULT,
+                        effective_policy_source: PolicySource::CheckOverride,
+                        children_complete: true,
                         agents: Vec::new(),
                     }],
                 }],
@@ -279,6 +297,22 @@ mod tests {
             crate::models::CheckId::from_u128(1).to_string()
         );
         assert_eq!(json["checks"][0]["name"], "api");
+        assert_eq!(
+            json["checks"][0]["effective_policy_source"],
+            "built_in_default"
+        );
+        assert_eq!(
+            json["checks"][0]["regions"][0]["effective_policy_source"],
+            "location_override"
+        );
+        assert_eq!(
+            json["checks"][0]["regions"][0]["zones"][0]["effective_policy_source"],
+            "check_override"
+        );
+        assert_eq!(
+            json["checks"][0]["regions"][0]["zones"][0]["children_complete"],
+            true
+        );
         assert_eq!(
             json["checks"][0]["regions"][0]["zones"][0]["state"],
             "unknown"
