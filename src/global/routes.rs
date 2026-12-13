@@ -757,6 +757,11 @@ struct CheckTreeDto {
     /// What this node rolls regions up by. A stored `global` override is
     /// applied by each region to its own root, never here.
     effective_policy: crate::rollup::RollupPolicy,
+    /// The global node applies its own fixed aggregate, not a coordinator override.
+    effective_policy_source: &'static str,
+    /// Aggregation combines cached pushes with optional live subtrees and cannot
+    /// guarantee that every possible region is represented for this check.
+    children_complete: bool,
     /// Region nodes as each region reported them. A region that did not
     /// answer carries its cached state, no zones and a `null` policy.
     regions: Vec<serde_json::Value>,
@@ -822,6 +827,8 @@ fn merge_region_tree(
                         "region": region,
                         "state": state,
                         "effective_policy": null,
+                        "effective_policy_source": null,
+                        "children_complete": false,
                         "zones": [],
                     })
                 });
@@ -831,6 +838,8 @@ fn merge_region_tree(
                 name: c.name,
                 state: c.state,
                 effective_policy: super::cache::ROLLUP,
+                effective_policy_source: "global_aggregate",
+                children_complete: false,
                 regions: nodes.into_values().collect(),
             }
         })
@@ -849,6 +858,8 @@ fn merge_region_tree(
             name,
             state: crate::rollup::rollup(&super::cache::ROLLUP, &states),
             effective_policy: super::cache::ROLLUP,
+            effective_policy_source: "global_aggregate",
+            children_complete: false,
             regions: nodes.into_values().collect(),
         }
     }));
@@ -1379,7 +1390,9 @@ mod tests {
         let us_tree = json!({"checks": [
             {"check_id": api.to_string(), "name": "api", "regions": [{
                 "region": "us", "state": "down", "effective_policy": stored,
-                "zones": [{"zone": "a", "state": "down", "effective_policy": stored, "agents": [
+                "effective_policy_source": "check_override", "children_complete": true,
+                "zones": [{"zone": "a", "state": "down", "effective_policy": stored,
+                    "effective_policy_source": "location_override", "children_complete": true, "agents": [
                     {"id": "agent-1", "state": "down", "staleness_ms": 10}
                 ]}],
             }]},
@@ -1397,6 +1410,8 @@ mod tests {
         let json = serde_json::to_value(&tree).unwrap();
         let api_node = &json["checks"][0];
         assert_eq!(api_node["name"], "api");
+        assert_eq!(api_node["effective_policy_source"], "global_aggregate");
+        assert_eq!(api_node["children_complete"], false);
         assert_eq!(
             api_node["effective_policy"],
             json!({"degraded_when": "any", "down_when": "any"})
@@ -1404,12 +1419,35 @@ mod tests {
         let regions = api_node["regions"].as_array().unwrap();
         assert_eq!(regions[0]["region"], "tw");
         assert_eq!(regions[0]["effective_policy"], serde_json::Value::Null);
+        assert_eq!(
+            regions[0]["effective_policy_source"],
+            serde_json::Value::Null
+        );
+        assert_eq!(regions[0]["children_complete"], false);
+        assert_eq!(regions[1]["effective_policy_source"], "check_override");
+        assert_eq!(regions[1]["children_complete"], true);
+        assert_eq!(
+            regions[1]["zones"][0]["effective_policy_source"],
+            "location_override"
+        );
         assert_eq!(regions[0]["state"], "up");
         assert_eq!(regions[1]["effective_policy"], stored);
         assert_eq!(regions[1]["zones"][0]["agents"][0]["id"], "agent-1");
         // A check no push carries still appears, rolled up by the same rule.
         assert_eq!(json["checks"][1]["check_id"], hidden.to_string());
         assert_eq!(json["checks"][1]["state"], "degraded");
+        // Older regional responses remain unknown, not guessed from values.
+        assert!(json["checks"][1]["regions"][0]
+            .get("effective_policy_source")
+            .is_none());
+        assert!(json["checks"][1]["regions"][0]
+            .get("children_complete")
+            .is_none());
+        assert_eq!(
+            json["checks"][1]["effective_policy_source"],
+            "global_aggregate"
+        );
+        assert_eq!(json["checks"][1]["children_complete"], false);
         assert_eq!(json["unavailable_regions"], json!(["tw"]));
     }
 }

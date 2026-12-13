@@ -34,6 +34,7 @@ export interface StoredRollupPolicy {
 }
 
 export type RegionTreeState = "up" | "degraded" | "down" | "unknown";
+export type RollupPolicySource = "check_override" | "location_override" | "built_in_default" | "global_aggregate";
 
 export interface RegionTreeAgent {
   id: string;
@@ -45,6 +46,8 @@ export interface RegionTreeZone {
   zone: string;
   state: RegionTreeState;
   effective_policy: RollupPolicy;
+  effective_policy_source?: RollupPolicySource;
+  children_complete?: boolean;
   agents: RegionTreeAgent[];
 }
 
@@ -53,6 +56,8 @@ export interface RegionTreeRegion {
   state: RegionTreeState;
   /** `null` on the global node when this region did not answer. */
   effective_policy: RollupPolicy | null;
+  effective_policy_source?: RollupPolicySource | null;
+  children_complete?: boolean;
   zones: RegionTreeZone[];
 }
 
@@ -62,6 +67,8 @@ export interface RegionTreeCheck {
   name: string;
   state: RegionTreeState;
   effective_policy: RollupPolicy;
+  effective_policy_source?: RollupPolicySource;
+  children_complete?: boolean;
   regions: RegionTreeRegion[];
 }
 
