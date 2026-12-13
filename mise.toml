@@ -1,6 +1,7 @@
 # Developer tool versions. CI installs from this file via jdx/mise-action, so a
 # local `hk check` and a GitHub Actions run use the same binaries.
 [tools]
+rust = "1.99.1"
 # Must match the hk version amended in hk.pkl.
 hk = "1.49.0"
 pkl = "latest"
