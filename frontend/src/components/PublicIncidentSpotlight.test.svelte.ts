@@ -33,9 +33,24 @@ describe('public incident spotlight', () => {
     const spotlight = screen.getByRole('region', { name: 'Active incident updates' });
     expect(spotlight).toHaveTextContent('DNS resolver');
     expect(await screen.findByText('Some requests are failing in US West.')).toBeInTheDocument();
-    expect(spotlight).toHaveTextContent('Automatic state change');
-    await fireEvent.click(screen.getByRole('button', { name: 'Full incident →' }));
+    expect(spotlight).not.toHaveTextContent('Automatic state change');
+    const link = screen.getByRole('link', { name: 'Full incident' });
+    expect(link).toHaveAttribute('href', '#/incident/inc-7');
+    await fireEvent.click(link);
     expect(onOpen).toHaveBeenCalledWith('inc-7');
+  });
+
+  it('links other active incidents from the same panel, preserving modified clicks', async () => {
+    mocks.fetchIncident.mockResolvedValue({ incident });
+    const other = { ...incident, id: 'inc 8', title: 'Delayed email', state: 'monitoring' as const };
+    const onOpen = vi.fn();
+    render(PublicIncidentSpotlight, { props: { incident, otherIncidents: [other], checks: [], onOpen } });
+    const link = screen.getByRole('link', { name: 'Delayed email' });
+    expect(link).toHaveAttribute('href', '#/incident/inc%208');
+    await fireEvent.click(link, { ctrlKey: true });
+    expect(onOpen).not.toHaveBeenCalled();
+    await fireEvent.click(link);
+    expect(onOpen).toHaveBeenCalledWith('inc 8');
   });
 
   it('does not invent a response when no updates have been published', async () => {

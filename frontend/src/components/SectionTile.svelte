@@ -38,7 +38,7 @@
   // triage from the summary is the whole reason the counts are here: without
   // them "Down" could mean one check of forty or all forty.
   const caption = $derived.by(() => {
-    const parts = [`${count} ${count === 1 ? 'check' : 'checks'}`];
+    const parts = [`${count} ${count === 1 ? 'monitor' : 'monitors'}`];
     if (rollup?.down) parts.push(`${rollup.down} down`);
     if (rollup?.degraded) parts.push(`${rollup.degraded} degraded`);
     if (rollup?.paused) parts.push(`${rollup.paused} paused`);

@@ -28,7 +28,7 @@ function mount(enabled: boolean, points: LatencyPoint[] | null = sparkline) {
   const onbarclick = vi.fn();
   const rendered = render(ComponentRow, {
     props: {
-      compact: true, check: mkCheck(enabled), uptime, sparkline: points,
+      check: mkCheck(enabled), uptime, sparkline: points,
       onselect, onbarclick,
     },
   });
@@ -51,18 +51,47 @@ describe('compact public service rows', () => {
   it('labels an intentionally disabled public monitor as paused rather than unknown', () => {
     const paused: Check = { ...mkCheck(false), enabled: false, status: 'unknown' };
     render(ComponentRow, { props: {
-      compact: true, check: paused, uptime: undefined, sparkline: null,
+      check: paused, uptime: undefined, sparkline: null,
       onselect: vi.fn(),
     } });
     expect(screen.getByRole('button', { name: /DNS/ })).toHaveTextContent('Paused');
     expect(screen.getByRole('button', { name: /DNS/ })).not.toHaveTextContent('Unknown ·');
   });
 
+  it('says when a monitor was last seen once its status is no longer current', () => {
+    const now = 1_800_000_000_000;
+    const late: Check = { ...mkCheck(false), cron: '*/30 * * * * *', last_check: now - 2 * 3_600_000 };
+    const { container } = render(ComponentRow, { props: {
+      check: late, uptime, sparkline: null, onselect: vi.fn(), now,
+    } });
+    const row = screen.getByRole('button', { name: /^DNS/ });
+    expect(row).toHaveTextContent('Last checked 2h ago');
+    expect(row).not.toHaveTextContent('Operational');
+    expect(container.querySelector('.public-service-row')).toHaveAttribute('data-status', 'unknown');
+  });
+
+  it('keeps a recently observed monitor live', () => {
+    const now = 1_800_000_000_000;
+    const fresh: Check = { ...mkCheck(false), cron: '*/30 * * * * *', last_check: now - 40_000 };
+    render(ComponentRow, { props: { check: fresh, uptime, sparkline: null, onselect: vi.fn(), now } });
+    expect(screen.getByRole('button', { name: /^DNS/ })).toHaveTextContent('Operational');
+  });
+
+  it('with no known schedule, notes an old observation without calling it stale', () => {
+    const now = 1_800_000_000_000;
+    const old: Check = { ...mkCheck(false), last_check: now - 2 * 3_600_000 };
+    delete old.cron;
+    const { container } = render(ComponentRow, { props: { check: old, uptime, sparkline: null, onselect: vi.fn(), now } });
+    expect(screen.getByRole('button', { name: /^DNS/ })).toHaveTextContent('Operational · checked 2h ago');
+    expect(container.querySelector('.public-service-row')).not.toHaveClass('stale');
+    expect(container.querySelector('.public-service-row')).toHaveAttribute('data-status', 'up');
+  });
+
   it('preserves no-data buckets as unknown rather than labeling them failures', () => {
     const check = mkCheck(false);
     render(ComponentRow, {
       props: {
-        compact: true, check,
+        check,
         uptime: { ...uptime, buckets: [{ start: 1000, end: 2000, uptime: null, up: 0, total: 0 }] },
         sparkline: null,
         onselect: vi.fn(),
@@ -83,17 +112,19 @@ describe('compact public service rows', () => {
     expect(screen.queryByRole('img', { name: /Latency history/ })).not.toBeInTheDocument();
   });
 
-  it('retains navigation and uptime-bucket selection', async () => {
-    const { onselect, onbarclick, container } = mount(true);
-    await fireEvent.click(screen.getByRole('button', { name: /DNS/ }));
+  it('opens each segment directly and keeps monitor navigation separate', async () => {
+    const { onselect, onbarclick } = mount(true);
+    const history = screen.getByRole('group', { name: 'Uptime history for DNS' });
+    const segments = Array.from(history.querySelectorAll('button.ubar'));
+    expect(segments).toHaveLength(2);
+    // One Tab stop for the whole strip, on the newest segment.
+    expect(segments.map((s) => s.getAttribute('tabindex'))).toEqual(['-1', '0']);
+    expect(segments[0]).toHaveAccessibleName(/100% up|operational/i);
+    await fireEvent.click(segments[0]);
+    expect(onbarclick).toHaveBeenCalledWith('dns', uptime.buckets[0]);
+    expect(onselect).not.toHaveBeenCalled();
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: /^DNS/ }));
     expect(onselect).toHaveBeenCalledWith('dns');
-    const bar = container.querySelector('.public-service-history .ubars')!;
-    const bounds = vi.spyOn(bar, 'getBoundingClientRect').mockReturnValue({
-      left: 0, right: 100, top: 0, bottom: 20, width: 100, height: 20,
-      x: 0, y: 0, toJSON: () => ({}),
-    } as DOMRect);
-    await fireEvent.click(bar, { clientX: 25 });
-    expect(onbarclick).toHaveBeenCalledWith('dns', expect.objectContaining({ uptime: 1 }));
-    bounds.mockRestore();
   });
 });
