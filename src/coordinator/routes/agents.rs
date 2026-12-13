@@ -73,6 +73,8 @@ fn sample(mut names: Vec<String>) -> Vec<String> {
 #[derive(Serialize)]
 struct AgentDto {
     agent_id: String,
+    /// True only for the agent embedded in this coordinator process.
+    embedded: bool,
     /// Where it reports from. The fleet is grouped by these, so an operator can
     /// see "eu-west has no live agents" rather than reading twenty agent ids.
     zone: String,
@@ -293,6 +295,7 @@ pub(in crate::coordinator) async fn agents_handler(
         .map(|(_, m)| m.name.clone())
         .collect();
 
+    let embedded_agent_id = coord.inner.embedded_agent_id.read().clone();
     let agents = rows
         .into_iter()
         .map(|r| {
@@ -300,6 +303,7 @@ pub(in crate::coordinator) async fn agents_handler(
             let said = declared.get(&r.agent_id);
             let poll_rtt_ms = said.and_then(|d| d.rtt_ms);
             AgentDto {
+                embedded: embedded_agent_id.as_deref() == Some(r.agent_id.as_str()),
                 zone: r.zone.clone(),
                 region: r.region.clone(),
                 status: if silence <= AGENT_STALE_AFTER_MS {

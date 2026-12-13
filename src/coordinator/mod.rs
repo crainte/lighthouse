@@ -267,6 +267,8 @@ struct Inner {
     /// after a restart; it is seeded from reported results at startup so a
     /// restart does not briefly forget the whole fleet.
     seen: parking_lot::RwLock<std::collections::HashMap<String, SeenAgent>>,
+    /// Identity of the agent embedded in this process, if any. Not replicated.
+    embedded_agent_id: parking_lot::RwLock<Option<String>>,
     auth: crate::auth::Auth,
     secure_cookies: bool,
     /// Reverse proxies trusted to supply `X-Forwarded-For` for login rate
@@ -387,6 +389,10 @@ impl Coordinator {
         self.inner
             .database
             .call_at(operation, std::panic::Location::caller())
+    }
+
+    pub fn set_embedded_agent(&self, agent_id: &str) {
+        *self.inner.embedded_agent_id.write() = Some(agent_id.to_owned());
     }
 
     pub fn mark_embedded_agent_live(&self, agent: &crate::config::AgentConfig) {
@@ -607,6 +613,7 @@ impl Coordinator {
                         })
                         .collect(),
                 ),
+                embedded_agent_id: parking_lot::RwLock::new(None),
                 auth,
                 secure_cookies: cfg.secure_cookies,
                 trusted_proxies,

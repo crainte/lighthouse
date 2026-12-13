@@ -223,6 +223,7 @@ async fn run_standalone(mut cfg: Config) -> Result<()> {
     cfg.agent.validate()?;
     cfg.coordinator.validate_cluster()?;
     let coord = Coordinator::new(&cfg.coordinator).await?;
+    coord.set_embedded_agent(&cfg.agent.agent_id);
     let (tx, mut rx) = mpsc::channel(1024);
 
     let ingest = coord.clone();
