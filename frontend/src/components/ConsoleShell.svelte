@@ -3,7 +3,8 @@
   import ConsoleIcon from './ConsoleIcon.svelte';
   import { sceneForSeason } from '../lib/seasonalScene';
   import type { Season } from '../lib/seasonalAtmosphere';
-  import { fetchCluster } from '../lib/admin';
+  import { AdminError } from '../lib/admin/client';
+  import { fetchCluster } from '../lib/admin/cluster';
 
   type NavPanel = { id: string; label: string; group: string };
 
@@ -21,6 +22,7 @@
     onSelect,
     onHome,
     onSignOut,
+    onExpired,
     children,
   }: {
     panels: readonly NavPanel[];
@@ -36,25 +38,59 @@
     onSelect: (id: string) => void;
     onHome: () => void;
     onSignOut: () => void;
+    onExpired: () => void;
     children: Snippet;
   } = $props();
 
   let menu = $state<HTMLDialogElement | null>(null);
   let nodeId = $state<string | null>(null);
+  let nodeStatus = $state<'loading' | 'ready' | 'error'>('loading');
+  let nodeError = $state<'unavailable' | 'timeout' | 'unauthorized' | 'forbidden'>('unavailable');
+  let identityAttempt = $state(0);
+  let content = $state<HTMLElement | null>(null);
+  const nodeErrorMessages = {
+    unavailable: 'Node identity unavailable.',
+    timeout: 'Node identity timed out.',
+    unauthorized: 'Session expired.',
+    forbidden: 'Node identity access denied.',
+  };
 
   $effect(() => {
-    if (!authenticated || nodeId) return;
-    let active = true;
-    fetchCluster()
+    // Session/mode changes invalidate identity; retry is explicit, never a loop.
+    const attempt = identityAttempt;
+    nodeId = null;
+    nodeStatus = 'loading';
+    if (!authenticated || !nodeMode) return;
+    const controller = new AbortController();
+    let disposed = false;
+    const timeout = setTimeout(() => {
+      nodeError = 'timeout';
+      nodeStatus = 'error';
+      controller.abort();
+    }, 10_000);
+    fetchCluster(controller.signal)
       .then((cluster) => {
-        if (active) nodeId = cluster.self.node_id;
+        if (disposed || controller.signal.aborted || attempt !== identityAttempt) return;
+        const id = cluster?.self?.node_id;
+        if (typeof id !== 'string' || !id.trim()) throw new Error('Missing node identity');
+        nodeId = id;
+        nodeStatus = 'ready';
       })
-      .catch(() => {});
+      .catch((error: unknown) => {
+        if (disposed || controller.signal.aborted) return;
+        nodeError = error instanceof AdminError && error.status === 401 ? 'unauthorized'
+          : error instanceof AdminError && error.status === 403 ? 'forbidden' : 'unavailable';
+        nodeStatus = 'error';
+      })
+      .finally(() => clearTimeout(timeout));
     return () => {
-      active = false;
+      disposed = true;
+      clearTimeout(timeout);
+      controller.abort();
     };
   });
   let menuButton = $state<HTMLButtonElement | null>(null);
+  let restoreMenuFocus = true;
 
   const liveLabel = $derived(
     wsStatus === 'open' ? 'Live updates connected' : wsStatus === 'connecting' ? 'Connecting to live updates' : 'Live updates disconnected',
@@ -62,6 +98,23 @@
   const liveTone = $derived(wsStatus === 'open' ? 'good' : wsStatus === 'connecting' ? 'warn' : 'bad');
   const modeLabel = $derived(nodeMode === 'global' ? 'Global' : 'Coordinator');
   const sidebarScene = $derived(sceneForSeason(season));
+
+  function skipToContent(event: MouseEvent) {
+    // #main alone would replace the app's hash route.
+    event.preventDefault();
+    content?.focus({ preventScroll: true });
+    content?.scrollIntoView({ block: 'start', behavior: 'instant' });
+  }
+
+  function recoverNodeIdentity() {
+    if (nodeError === 'unauthorized') {
+      if (menu?.open) restoreMenuFocus = false;
+      closeMenu();
+      onExpired();
+    } else {
+      identityAttempt += 1;
+    }
+  }
 
   function choose(id: string) {
     menu?.close();
@@ -73,7 +126,12 @@
   }
 
   function closeMenu() {
-    menu?.close();
+    if (menu?.open) menu.close();
+  }
+
+  function menuClosed() {
+    if (restoreMenuFocus) menuButton?.focus();
+    restoreMenuFocus = true;
   }
 
   function startsGroup(index: number) {
@@ -92,15 +150,43 @@
       onclick={() => (mobile ? choose(panel.id) : onSelect(panel.id))}
     >
       <ConsoleIcon name={panel.id} />
-      {panel.label}
-      {#if panel.id === 'incidents' && incidentCount > 0}
-        <span class="count-badge" class:quiet={incidentsUnacknowledged === 0}>{incidentCount}</span>
-      {/if}
+      <span class="nav-label">
+        <span class="nav-label-row">
+          {panel.label}
+          {#if panel.id === 'incidents' && incidentCount > 0}
+            <span class="count-badge" class:quiet={incidentsUnacknowledged === 0}>At least {incidentCount} open</span>
+          {/if}
+        </span>
+        {#if panel.id === 'incidents' && incidentsUnacknowledged > 0}
+          <span class="incident-summary bad">At least {incidentsUnacknowledged} unacknowledged</span>
+        {/if}
+      </span>
     </button>
   {/each}
 {/snippet}
 
+{#snippet nodeIdentity()}
+  {#if authenticated}
+    <div class="node-context" role="group" aria-label="Current node">
+      <div class="node-status" role="status">
+        {#if nodeStatus === 'ready'}
+          <bdi class="mono-text node-id" title={nodeId ?? undefined}>{nodeId}</bdi>
+        {:else if nodeStatus === 'loading'}
+          <span>Loading node identity…</span>
+        {:else}
+          <span class="warn">{nodeErrorMessages[nodeError]}</span>
+        {/if}
+      </div>
+      <span class="quiet">{modeLabel}</span>
+      {#if nodeStatus === 'error'}
+        <button class="identity-retry" onclick={recoverNodeIdentity}>{nodeError === 'unauthorized' ? 'Sign in again' : 'Retry node lookup'}</button>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
 <div class="console">
+  <a class="skip-link" href="#main" onclick={skipToContent}>Skip to main content</a>
   <aside class="sidebar" aria-label="Console navigation">
     <!-- Ambient artwork only. The brand, links and status footer remain above
          the image layer with solid contrast, even in seasonal modes. -->
@@ -116,13 +202,12 @@
       {#if authenticated}{@render navigation(false)}{/if}
     </nav>
     <div class="nav-footer">
-
-      <div class="connection"><span class="mono-text">{nodeId ?? nodeMode}</span><span class="quiet">· {modeLabel}</span></div>
+      {@render nodeIdentity()}
       <button class="nav-item" onclick={onHome}><ConsoleIcon name="arrow" />Public status page</button>
       {#if authenticated}
         <div class="account">
-          <span class="avatar">OP</span><span>Operator <span class="quiet tiny">/ admin</span></span>
-          <button onclick={onSignOut} aria-label="Log out" title="Log out">↗</button>
+          <span class="avatar">OP</span><span class="account-label"><span>Operator</span><span class="quiet tiny">admin</span></span>
+          <button onclick={onSignOut} aria-label="Log out" title="Log out"><ConsoleIcon name="logout" /></button>
         </div>
       {/if}
     </div>
@@ -134,30 +219,31 @@
         <button class="menu-toggle" bind:this={menuButton} onclick={openMenu} aria-label="Open navigation" aria-haspopup="dialog">
           <ConsoleIcon name="menu" />
         </button>
-        <span class="muted context">Workspace</span><span class="slash">/</span><strong>{title}</strong>
+        <span class="muted context">Workspace</span><span class="slash" aria-hidden="true">/</span><strong title={title}>{title}</strong>
       </div>
       <div class="top-actions">
-        <span class="freshness tiny muted">{nodeId ?? modeLabel} · {modeLabel} view</span>
+        <span class="freshness tiny muted">{modeLabel} view</span>
         <span class="connection header-live" role="status" title={liveLabel}>
           <span class="dot {liveTone}" aria-hidden="true"></span><span>{wsStatus === 'open' ? 'Live' : wsStatus === 'connecting' ? 'Connecting' : 'Disconnected'}</span>
         </span>
       </div>
     </header>
-    <main class="content" class:page={!overview} id="main" tabindex="-1">
+    <main class="content" class:page={!overview} id="main" tabindex="-1" bind:this={content}>
       {@render children()}
     </main>
   </div>
 
-  <dialog class="mobile-dialog" bind:this={menu} aria-labelledby="console-mobile-title" onclose={() => menuButton?.focus()}>
+  <dialog class="mobile-dialog" bind:this={menu} aria-labelledby="console-mobile-title" onclose={menuClosed}>
     <div class="dialog-head">
       <h2 id="console-mobile-title">Lightkeeper</h2>
-      <button class="close" onclick={closeMenu} aria-label="Close navigation">×</button>
+      <button class="close" onclick={closeMenu} aria-label="Close navigation"><ConsoleIcon name="close" /></button>
     </div>
-    <nav aria-label="Mobile main">
+    <nav class="nav-scroll" aria-label="Mobile main">
       {#if authenticated}{@render navigation(true)}{/if}
       <button class="nav-item" onclick={() => { closeMenu(); onHome(); }}><ConsoleIcon name="arrow" />Public status page</button>
-      {#if authenticated}<button class="nav-item" onclick={() => { closeMenu(); onSignOut(); }}>Log out</button>{/if}
+      {#if authenticated}<button class="nav-item" onclick={() => { closeMenu(); onSignOut(); }}><ConsoleIcon name="logout" />Log out</button>{/if}
     </nav>
+    <div class="drawer-identity">{@render nodeIdentity()}</div>
   </dialog>
 </div>
 
@@ -189,6 +275,24 @@
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
     transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+  }
+  .skip-link {
+    position: fixed;
+    inset-block-start: 8px;
+    inset-inline-start: 8px;
+    z-index: 10;
+    max-width: calc(100vw - 16px);
+    padding: 12px 16px;
+    border: 1px solid var(--focus);
+    border-radius: 5px;
+    background: var(--nav);
+    color: var(--text);
+    transform: translateY(calc(-100% - 16px));
+  }
+  .skip-link:focus {
+    transform: translateY(0);
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
   }
   button:hover {
     background-color: var(--hover);
@@ -263,8 +367,36 @@
     letter-spacing: 0.06em;
   }
   .nav-scroll {
-    overflow: auto;
+    overflow-y: auto;
     flex: 1;
+    min-height: 0;
+    padding: 5px;
+    scroll-padding-block: 5px;
+    overscroll-behavior-y: contain;
+    scrollbar-gutter: stable;
+    scrollbar-width: auto;
+    scrollbar-color: var(--focus) var(--border);
+  }
+  /* Keep the rail visible without a hover. Firefox recognizes the WebKit
+     selector without painting it, so retain its standard scrollbar colors. */
+  @supports selector(::-webkit-scrollbar) and (not (-moz-appearance: none)) {
+    .nav-scroll { scrollbar-color: auto; }
+  }
+  .nav-scroll::-webkit-scrollbar {
+    width: 10px;
+  }
+  .nav-scroll::-webkit-scrollbar-track {
+    background: var(--border);
+    border-radius: 5px;
+  }
+  .nav-scroll::-webkit-scrollbar-thumb {
+    background: var(--focus);
+    border: 2px solid var(--border);
+    border-radius: 5px;
+    background-clip: padding-box;
+  }
+  .brand, .nav-footer, .dialog-head {
+    flex-shrink: 0;
   }
   .nav-section {
     margin: 23px 12px 7px;
@@ -299,8 +431,25 @@
     width: 2px;
     background: var(--green);
   }
+  .nav-label {
+    flex: 1;
+    min-width: 0;
+  }
+  .nav-label-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+  .incident-summary {
+    display: block;
+    margin-top: 2px;
+    font-size: 11px;
+    overflow-wrap: anywhere;
+  }
   .count-badge {
     margin-left: auto;
+    flex-shrink: 0;
     font-size: 10px;
     min-width: 18px;
     text-align: center;
@@ -317,6 +466,38 @@
     border-top: 1px solid var(--border);
     padding-top: 12px;
     margin-top: 18px;
+  }
+  .node-context {
+    min-width: 0;
+    padding: 5px 12px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .node-status { min-width: 0; }
+  .node-id {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .identity-retry {
+    display: block;
+    min-height: 44px;
+    max-width: 100%;
+    margin-top: 4px;
+    padding: 8px 0;
+    border-radius: 4px;
+    color: var(--text);
+    font-size: 12px;
+    text-align: start;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .drawer-identity {
+    flex-shrink: 0;
+    border-top: 1px solid var(--border);
+    padding-top: 8px;
   }
   .connection {
     display: flex;
@@ -343,6 +524,10 @@
     padding: 14px 6px 0;
     font-size: 12px;
   }
+  .account-label {
+    display: grid;
+    min-width: 0;
+  }
   .avatar {
     width: 28px;
     height: 28px;
@@ -350,12 +535,19 @@
     place-items: center;
     background: #1c2d3b;
     border-radius: 50%;
+    flex-shrink: 0;
     color: #b2c4d4;
     font-size: 10px;
   }
   .account button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
     margin-left: auto;
-    min-height: 36px;
+    width: 44px;
+    min-height: 44px;
+    padding: 0;
     border-radius: 5px;
   }
   .workspace {
@@ -374,7 +566,17 @@
     display: flex;
     align-items: center;
     gap: 12px;
+    min-width: 0;
     font-size: 12px;
+  }
+  .crumb strong {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .crumb .context, .crumb .slash {
+    flex-shrink: 0;
   }
   .crumb .slash {
     color: #61748b;
@@ -382,6 +584,7 @@
   .top-actions {
     display: flex;
     align-items: center;
+    flex-shrink: 0;
     gap: 18px;
   }
   .menu-toggle {
@@ -392,8 +595,9 @@
     max-width: 1560px;
     margin: auto;
   }
-  .content:focus {
-    outline: none;
+  .content:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
   }
   .content.page {
     padding-top: 28px;
@@ -413,6 +617,11 @@
     border-right: 1px solid var(--border);
     padding: 16px;
     font: 14px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  }
+  .mobile-dialog[open] {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
   }
   .mobile-dialog::backdrop {
     background: #020810b8;
@@ -435,10 +644,11 @@
     gap: 14px;
   }
   .close {
+    display: grid;
+    place-items: center;
     width: 44px;
     height: 44px;
     border-radius: 5px;
-    font-size: 22px;
   }
   @media (max-width: 1150px) {
     .top-actions .freshness {
@@ -459,6 +669,7 @@
     }
     .menu-toggle {
       display: inline-flex;
+      flex-shrink: 0;
       width: 44px;
       height: 44px;
       align-items: center;
@@ -469,10 +680,7 @@
       gap: 8px;
     }
     .crumb .context,
-  .crumb strong {
-    font-weight: 700;
-  }
-  .crumb .slash {
+    .crumb .slash {
       display: none;
     }
     .top-actions {

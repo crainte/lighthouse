@@ -93,8 +93,8 @@ export interface ClusterResponse {
 /** Lives outside `/admin/*`: cluster membership is coordinator state, not
  *  status-page configuration, but it carries the same session and 401s the
  *  same way. */
-export function fetchCluster(): Promise<ClusterResponse> {
-  return request<ClusterResponse>("/api/v1/cluster");
+export function fetchCluster(signal?: AbortSignal): Promise<ClusterResponse> {
+  return request<ClusterResponse>("/api/v1/cluster", { signal });
 }
 
 /** Permanently remove a peer from the cluster. It cannot rejoin under the

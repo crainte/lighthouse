@@ -34,6 +34,10 @@
     <path d="M4 6h16M4 12h16M4 18h16" />
   {:else if name === 'search'}
     <circle cx="10" cy="10" r="6" /><path d="m15 15 5 5" />
+  {:else if name === 'logout'}
+    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M9 12h12m-5-5 5 5-5 5" />
+  {:else if name === 'close'}
+    <path d="m6 6 12 12M18 6 6 18" />
   {/if}
 </svg>
 

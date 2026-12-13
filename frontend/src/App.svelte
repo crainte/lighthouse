@@ -909,7 +909,7 @@
     {@const incEditing = view.incident ?? null}
     {@const meta = ADMIN_PANELS.find((p) => p.id === panel)}
     {@const openCount = adminIncidents.filter((i) => i.state !== 'resolved').length}
-    {@const unacked = adminIncidents.filter((i) => i.state === 'detected').length}
+    {@const unacked = adminIncidents.filter((i) => i.state !== 'resolved' && !i.acknowledged).length}
     <ConsoleShell
       panels={ADMIN_PANELS}
       active={panel}
@@ -924,6 +924,7 @@
       onSelect={(id) => selectPanel(id as AdminPanel)}
       onHome={goHome}
       onSignOut={signOut}
+      onExpired={onExpired}
     >
         {#if !sessionChecked}
           <div class="notice">Checking session…</div>
