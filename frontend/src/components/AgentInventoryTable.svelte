@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Agent } from '../lib/api';
-  import { formatRelativeTime } from '../lib/format';
+  import { agentContactLabel, agentLastSeen, agentLastSeenTitle } from '../lib/agentContact';
   import { regionFlag } from '../lib/regionFlag';
   import type { SortKey } from './agents-admin/fleet';
   import { placeName } from './agents-admin/fleet';
@@ -44,7 +44,7 @@
     { key: 'reporting', title: 'Checks' },
     { key: 'results', title: 'Results / 24h' },
   ];
-  function state(a: Agent) { return a.retired ? 'Retired' : a.status === 'up' ? 'Reporting' : 'Silent'; }
+
 </script>
 
 <div class="inventory-layout" class:inspect-open={selected !== null}>
@@ -67,13 +67,13 @@
               <td>
                 <button class="agent-link" onclick={() => onSelect(agent.agent_id)} aria-pressed={selectedId === agent.agent_id}>
                   <span class="agent-cube" aria-hidden="true">⬡</span>
-                  <span><strong>{agent.agent_id}</strong><small>{placeName(agent.region)} / {placeName(agent.zone)}</small></span>
+                  <span><strong>{agent.agent_id}</strong><small>{agent.embedded_contact ? 'Embedded · ' : ''}{placeName(agent.region)} / {placeName(agent.zone)}</small></span>
                 </button>
               </td>
               <td><span class="flag" aria-hidden="true">{regionFlag(agent.region) ?? '◎'}</span> {placeName(agent.region)}</td>
               <td>{placeName(agent.zone)}</td>
-              <td><span class="state" class:good={agent.status === 'up' && !agent.retired} class:retired={agent.retired}><i></i>{state(agent)}</span></td>
-              <td title={new Date(agent.last_seen).toLocaleString()}>{formatRelativeTime(agent.last_seen)}</td>
+              <td><span class="state" class:good={agent.status === 'up' && !agent.retired} class:retired={agent.retired}><i></i>{agentContactLabel(agent)}</span></td>
+              <td title={agentLastSeenTitle(agent)}>{agentLastSeen(agent)}</td>
               <td>{agent.poll_rtt_ms === null ? '—' : agent.poll_rtt_ms + ' ms'}</td>
               <td>{agent.checks_reporting}</td>
               <td>{agent.results_24h.toLocaleString()}</td>
@@ -96,9 +96,9 @@
       </header>
       <div class="inspector-section">
         <h4>Agent status</h4>
-        <span class="state" class:good={selected.status === 'up' && !selected.retired} class:retired={selected.retired}><i></i>{state(selected)}</span>
+        <span class="state" class:good={selected.status === 'up' && !selected.retired} class:retired={selected.retired}><i></i>{agentContactLabel(selected)}</span>
         <dl>
-          <div><dt>Last seen</dt><dd title={new Date(selected.last_seen).toLocaleString()}>{formatRelativeTime(selected.last_seen)}</dd></div>
+          <div><dt>Last seen</dt><dd title={agentLastSeenTitle(selected)}>{agentLastSeen(selected)}</dd></div>
           <div><dt>Poll RTT</dt><dd>{selected.poll_rtt_ms === null ? 'Not reported' : selected.poll_rtt_ms + ' ms'}</dd></div>
           <div><dt>Checks reporting</dt><dd>{selected.checks_reporting}</dd></div>
           <div><dt>Results / 24h</dt><dd>{selected.results_24h.toLocaleString()}</dd></div>
@@ -131,7 +131,7 @@
         <p class="hint">Purge permanently deletes this agent's recorded results. Checks explicitly pinned to it must be reassigned first.</p>
         {#if pending === selected.agent_id}
           <div role="alert" class="purge-confirm">
-            <p>Delete {selected.agent_id} and its recorded results? This cannot be undone. {selected.assigned_checks} checks explicitly reference this agent.</p>
+            <p>Delete results recorded by {selected.agent_id}? {selected.embedded_contact ? 'The embedded agent will remain in inventory. ' : ''}This cannot be undone. {selected.assigned_checks} checks explicitly reference this agent.</p>
             {#if purgeError}<p class="admin-error">{purgeError}</p>{/if}
             <div class="purge-actions">
               <button class="btn danger" disabled={purging} onclick={() => onConfirmPurge(selected.agent_id)}>{purging ? 'Purging…' : 'Confirm purge'}</button>

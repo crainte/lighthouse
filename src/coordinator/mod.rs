@@ -4,6 +4,7 @@ pub mod cluster;
 pub mod database;
 pub mod db_limits;
 mod dispatch;
+mod embedded;
 mod fleet;
 mod global_push;
 pub mod gossip;
@@ -267,6 +268,7 @@ struct Inner {
     /// after a restart; it is seeded from reported results at startup so a
     /// restart does not briefly forget the whole fleet.
     seen: parking_lot::RwLock<std::collections::HashMap<String, SeenAgent>>,
+    embedded: std::sync::OnceLock<embedded::EmbeddedAgent>,
     auth: crate::auth::Auth,
     secure_cookies: bool,
     /// Reverse proxies trusted to supply `X-Forwarded-For` for login rate
@@ -387,21 +389,6 @@ impl Coordinator {
         self.inner
             .database
             .call_at(operation, std::panic::Location::caller())
-    }
-
-    pub fn mark_embedded_agent_live(&self, agent: &crate::config::AgentConfig) {
-        self.inner.seen.write().insert(
-            agent.agent_id.clone(),
-            SeenAgent {
-                zone: agent.zone.clone(),
-                region: agent.region.clone(),
-                at: chrono::Utc::now().timestamp_millis(),
-                window_ms: unreachable_after_ms(self.inner.missed_polls, Some(agent.poll_secs)),
-                rtt_ms: Some(0),
-                kinds: None,
-                build: None,
-            },
-        );
     }
 
     /// Check definitions are persisted and authoritative. Runtime edits survive
@@ -607,6 +594,7 @@ impl Coordinator {
                         })
                         .collect(),
                 ),
+                embedded: Default::default(),
                 auth,
                 secure_cookies: cfg.secure_cookies,
                 trusted_proxies,
@@ -797,17 +785,8 @@ impl Coordinator {
 
     /// Persist who is polling this node, and tell the peers.
     ///
-    /// `Inner::seen` is a node-local map written only by `agent_checks_handler`,
-    /// so before this existed each coordinator's fleet view contained only the
-    /// agents polling *it* — a three-node cluster reported two of its three
-    /// regions down on every node. The persisted twin (`agent_polls`) is what
-    /// the status page and Admin > Agents actually read now.
-    ///
-    /// Runs on **every** coordinator, not only a clustered one: writing `seen`
-    /// down is also what carries the fleet across a restart on a single node.
-    /// Placement is deliberately *not* changed — `agent_checks_handler` still
-    /// decides from local `seen`, so "one probe per zone" still holds and a
-    /// peer's agents are never handed this node's checks.
+    /// Persist remote assignment contact. Placement and the UI combine these
+    /// records with the local coordinator's current observations.
     ///
     /// A snapshot per tick rather than a message per poll: the traffic is
     /// bounded by peers × tick, not by how many agents the fleet has.
@@ -842,6 +821,7 @@ impl Coordinator {
                         coordinator: Some(coord.inner.node_id.clone()),
                     })
                     .collect();
+
                 let present: std::collections::HashSet<&str> =
                     current.iter().map(|row| row.agent_id.as_str()).collect();
                 sent.retain(|agent_id, _| present.contains(agent_id.as_str()));

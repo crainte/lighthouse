@@ -217,40 +217,11 @@ async fn run_catalogue_restore(
     Ok(())
 }
 
-/// Standalone: agent produces results into an in-process channel that
-/// the coordinator drains directly — no HTTP hop.
-async fn run_standalone(mut cfg: Config) -> Result<()> {
-    cfg.agent.validate()?;
+/// Standalone: assignments and results stay in-process.
+async fn run_standalone(cfg: Config) -> Result<()> {
     cfg.coordinator.validate_cluster()?;
     let coord = Coordinator::new(&cfg.coordinator).await?;
-    let (tx, mut rx) = mpsc::channel(1024);
-
-    let ingest = coord.clone();
-    tokio::spawn(async move {
-        while let Some(result) = rx.recv().await {
-            ingest.ingest(vec![result]).await;
-        }
-    });
-
-    let heartbeat = coord.clone();
-    let embedded_agent = cfg.agent.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(
-            embedded_agent.poll_secs.max(1),
-        ));
-        loop {
-            interval.tick().await;
-            heartbeat.mark_embedded_agent_live(&embedded_agent);
-        }
-    });
-
-    let port = cfg
-        .coordinator
-        .listen
-        .rsplit_once(':')
-        .map_or("8080", |(_, port)| port);
-    cfg.agent.coordinator_url = vec![format!("http://127.0.0.1:{port}")];
-    tokio::spawn(agent::sync_loop(cfg.agent.clone(), tx));
+    coord.start_embedded_agent(cfg.agent)?;
     serve(coord, &cfg.coordinator.listen).await
 }
 

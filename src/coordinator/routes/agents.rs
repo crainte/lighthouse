@@ -21,7 +21,8 @@
 //! because minting and revoking are the admin-side counterpart to the same
 //! secret `authenticate_agent` checks: the two halves of one mechanism.
 
-use super::super::fleet::{unreachable_after_ms, AGENT_RETIRED_AFTER_MS, AGENT_STALE_AFTER_MS};
+use super::super::embedded::EmbeddedContact;
+use super::super::fleet::{unreachable_after_ms, AGENT_RETIRED_AFTER_MS};
 use super::super::router::{error_response, internal_error};
 use super::super::{storage, Coordinator, SeenAgent};
 use super::checks::PurgedResponse;
@@ -77,7 +78,11 @@ struct AgentDto {
     /// see "eu-west has no live agents" rather than reading twenty agent ids.
     zone: String,
     region: String,
-    last_seen: i64,
+    last_seen: Option<i64>,
+    /// Present only for the checker in this process; distinguishes starting
+    /// up, failed refresh, and missed refreshes from successful contact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    embedded_contact: Option<EmbeddedContact>,
     checks_reporting: u32,
     results_24h: u32,
     /// Silent long enough to be treated as decommissioned. Its history is kept.
@@ -85,7 +90,7 @@ struct AgentDto {
     /// How many checks name this agent explicitly. Purging one that is still
     /// named would stop those checks running.
     assigned_checks: u32,
-    /// Derived liveness: an agent that hasn't reported recently is stale.
+    /// Derived from assignment contact, independently of result counts.
     status: Status,
     /// Round-trip of its last poll, ms, as the agent measured it. `None` for an
     /// agent seen only through reported results, never a live poll.
@@ -106,6 +111,8 @@ struct AgentDto {
 /// a local poll, or a peer's replicated poll row.
 struct Declared {
     at: i64,
+    zone: String,
+    region: String,
     rtt_ms: Option<i64>,
     build: Option<String>,
     /// Wire names as sent, not parsed — a kind this node has never heard of
@@ -136,6 +143,8 @@ fn declarations(
                 p.agent_id,
                 Declared {
                     at: p.at,
+                    zone: p.zone,
+                    region: p.region,
                     rtt_ms: p.rtt_ms,
                     build: p.build,
                     kinds: p.kinds.map(|k| split_kinds(&k)),
@@ -153,6 +162,8 @@ fn declarations(
                 id.clone(),
                 Declared {
                     at: s.at,
+                    zone: s.zone.clone(),
+                    region: s.region.clone(),
                     rtt_ms: s.rtt_ms,
                     build: s.build.clone(),
                     kinds: s
@@ -200,6 +211,14 @@ pub(in crate::coordinator) async fn ingest_handler(
         Ok(b) => b,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, &e.to_string()),
     };
+    if let Some(embedded) = coord.inner.embedded.get() {
+        if batch.results.iter().any(|r| r.agent_id == embedded.id) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "agent id is reserved for the embedded agent",
+            );
+        }
+    }
     // An agent does not get to say where it is. Zone and region decide placement
     // and are shown as the location an outage was seen from, so a caller able to
     // name its own could answer for a zone it is not in.
@@ -216,12 +235,10 @@ pub(in crate::coordinator) async fn ingest_handler(
     StatusCode::ACCEPTED.into_response()
 }
 
-/// Agents that have reported results.
+/// Agents known from local configuration, assignment polls, or results.
 ///
-/// There is no registration: an agent exists because it sent something. That
-/// keeps deployment to "run another one", but it means an agent can only ever
-/// *stop* existing by falling silent — so retirement is derived from
-/// `last_seen` rather than being a state anyone has to maintain.
+/// Remote agents need no separate inventory registration. The local checker
+/// exists even before its first assignment poll.
 ///
 /// Admin-only. The fleet is infrastructure detail — agent ids, zones, regions
 /// and reporting cadence together map where monitoring runs from, which is not
@@ -231,7 +248,7 @@ pub(in crate::coordinator) async fn agents_handler(
     _admin: AdminSession,
 ) -> Response {
     let now = chrono::Utc::now().timestamp_millis();
-    let (rows, polls) = match coord
+    let (mut rows, polls) = match coord
         .db(move |storage| Ok((storage.list_agents(now)?, storage.list_agent_polls()?)))
         .await
     {
@@ -242,11 +259,63 @@ pub(in crate::coordinator) async fn agents_handler(
     // A check pinned to agents that are all silent never runs, and nothing
     // else would say so: the check simply stops producing results, which looks
     // identical to a check nobody has got to yet.
-    let live: std::collections::HashSet<String> = rows
+    let seen = coord.inner.seen.read();
+    let mut live: std::collections::HashSet<String> = seen
         .iter()
-        .filter(|r| now - r.last_seen <= AGENT_STALE_AFTER_MS)
-        .map(|r| r.agent_id.clone())
+        .filter(|(_, s)| now - s.at <= s.window_ms)
+        .map(|(id, _)| id.clone())
+        .chain(
+            polls
+                .iter()
+                .filter(|p| now - p.at <= p.window_ms)
+                .map(|p| p.agent_id.clone()),
+        )
         .collect();
+    let mut declared = declarations(polls, &seen, &coord.inner.node_id);
+    drop(seen);
+    let embedded = coord
+        .inner
+        .embedded
+        .get()
+        .map(|agent| (agent, agent.contact(now)));
+    if let Some((agent, (contact, at))) = embedded {
+        live.remove(&agent.id);
+        if contact.is_reporting() {
+            live.insert(agent.id.clone());
+        }
+        declared.insert(
+            agent.id.clone(),
+            Declared {
+                at: at.unwrap_or_default(),
+                zone: agent.zone.clone(),
+                region: agent.region.clone(),
+                rtt_ms: None,
+                kinds: Some(
+                    agent
+                        .kinds
+                        .iter()
+                        .map(|kind| kind.as_db().to_string())
+                        .collect(),
+                ),
+                build: Some(agent.build.clone()),
+                coordinator: Some(coord.inner.node_id.clone()),
+            },
+        );
+    }
+    let reported: std::collections::HashSet<_> = rows.iter().map(|r| r.agent_id.as_str()).collect();
+    let unreported: Vec<_> = declared
+        .iter()
+        .filter(|(id, _)| !reported.contains(id.as_str()))
+        .map(|(id, d)| storage::AgentRow {
+            agent_id: id.clone(),
+            zone: d.zone.clone(),
+            region: d.region.clone(),
+            last_seen: d.at,
+            checks_reporting: 0,
+            results_24h: 0,
+        })
+        .collect();
+    rows.extend(unreported);
     let orphaned: Vec<String> = coord
         .inner
         .checks
@@ -260,8 +329,6 @@ pub(in crate::coordinator) async fn agents_handler(
         })
         .map(|(_, m)| m.name.clone())
         .collect();
-
-    let declared = declarations(polls, &coord.inner.seen.read(), &coord.inner.node_id);
 
     let unrunnable: Vec<String> = coord
         .inner
@@ -293,21 +360,34 @@ pub(in crate::coordinator) async fn agents_handler(
         .map(|(_, m)| m.name.clone())
         .collect();
 
-    let agents = rows
+    let mut agents: Vec<_> = rows
         .into_iter()
         .map(|r| {
-            let silence = now - r.last_seen;
             let said = declared.get(&r.agent_id);
+            let embedded = embedded.filter(|(agent, _)| agent.id == r.agent_id);
+            let last_seen = match embedded {
+                Some((_, (_, at))) => at,
+                None => Some(said.map_or(r.last_seen, |d| d.at.max(r.last_seen))),
+            };
             let poll_rtt_ms = said.and_then(|d| d.rtt_ms);
             AgentDto {
-                zone: r.zone.clone(),
-                region: r.region.clone(),
-                status: if silence <= AGENT_STALE_AFTER_MS {
+                zone: said
+                    .filter(|d| embedded.is_some() || d.at >= r.last_seen)
+                    .map_or(r.zone, |d| d.zone.clone()),
+                region: said
+                    .filter(|d| embedded.is_some() || d.at >= r.last_seen)
+                    .map_or(r.region, |d| d.region.clone()),
+                status: if live.contains(&r.agent_id) {
                     Status::Up
+                } else if embedded
+                    .is_some_and(|(_, (contact, _))| contact == EmbeddedContact::Pending)
+                {
+                    Status::Unknown
                 } else {
                     Status::Down
                 },
-                retired: silence > AGENT_RETIRED_AFTER_MS,
+                retired: embedded.is_none()
+                    && last_seen.is_some_and(|at| now - at > AGENT_RETIRED_AFTER_MS),
                 assigned_checks: coord
                     .inner
                     .checks
@@ -316,7 +396,8 @@ pub(in crate::coordinator) async fn agents_handler(
                     .filter(|m| m.agents.contains(&r.agent_id))
                     .count() as u32,
                 agent_id: r.agent_id,
-                last_seen: r.last_seen,
+                last_seen,
+                embedded_contact: embedded.map(|(_, (contact, _))| contact),
                 checks_reporting: r.checks_reporting,
                 results_24h: r.results_24h,
                 poll_rtt_ms,
@@ -326,6 +407,11 @@ pub(in crate::coordinator) async fn agents_handler(
             }
         })
         .collect();
+    agents.sort_unstable_by(|a, b| {
+        b.last_seen
+            .cmp(&a.last_seen)
+            .then(a.agent_id.cmp(&b.agent_id))
+    });
     Json(AgentsResponse {
         agents,
         checks_with_no_live_agent_total: orphaned.len(),
@@ -336,8 +422,8 @@ pub(in crate::coordinator) async fn agents_handler(
     .into_response()
 }
 
-/// Delete every result an agent ever reported, which also removes it from the
-/// agent list — the list is derived from those rows.
+/// Delete every result an agent ever reported and its saved poll. A remote
+/// agent can reappear on its next poll; the configured embedded agent stays.
 ///
 /// This is the only way an agent can be made to disappear promptly, and it
 /// destroys history, so it is deliberately separate from an agent simply
@@ -372,6 +458,7 @@ pub(in crate::coordinator) async fn purge_agent_handler(
         .await
     {
         Ok(rows) => {
+            coord.inner.seen.write().remove(&agent_id);
             info!(agent = %agent_id, rows, "purged agent history");
             Json(PurgedResponse { purged: rows }).into_response()
         }
@@ -422,8 +509,8 @@ fn authenticate_agent(
 }
 
 #[derive(Serialize)]
-struct AgentChecksResponse {
-    checks: Vec<CheckConfig>,
+pub(in crate::coordinator) struct AgentChecksResponse {
+    pub(in crate::coordinator) checks: Vec<CheckConfig>,
     /// Checks omitted because this coordinator cannot resolve their secret
     /// references. Kept alongside the successful assignments so one regional
     /// configuration mistake does not make an entire fleet retain stale work.
@@ -432,7 +519,7 @@ struct AgentChecksResponse {
     /// a restarted agent resumes retry/down cadence rather than waiting a
     /// whole schedule to notice recovery.
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
-    failing: std::collections::HashMap<crate::models::CheckId, u32>,
+    pub(in crate::coordinator) failing: std::collections::HashMap<crate::models::CheckId, u32>,
 }
 
 /// A configuration error for an omitted check, naming the missing reference
@@ -497,6 +584,21 @@ pub(in crate::coordinator) async fn agent_checks_handler(
         .into_response();
     };
 
+    if coord
+        .inner
+        .embedded
+        .get()
+        .is_some_and(|embedded| embedded.id == caller)
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "agent id is reserved for the embedded agent",
+        );
+    }
+    let polls = match coord.db(|storage| storage.list_agent_polls()).await {
+        Ok(polls) => polls,
+        Err(e) => return internal_error(e),
+    };
     let now = chrono::Utc::now().timestamp_millis();
 
     // Asking for work is contact, and it is the only signal a freshly booted
@@ -532,50 +634,58 @@ pub(in crate::coordinator) async fn agent_checks_handler(
         seen.retain(|_, s| now - s.at <= s.window_ms);
     }
 
-    // Check config is an in-memory snapshot refreshed with every accepted
-    // config entry. Only the cluster-wide agent poll rows still require a
-    // database job for placement.
-    let checks = coord.inner.check_catalogue.read().clone();
-    let polls = match coord.db(|storage| storage.list_agent_polls()).await {
-        Ok(polls) => polls,
-        Err(e) => return internal_error(e),
-    };
+    Json(coord.assignments_for(caller, now, &polls, false)).into_response()
+}
 
-    // Placement needs the cluster-wide fresh union, not just this node's
-    // callers: an agent can fail over to a peer between polls without losing
-    // its assignment here. For each agent, select the newest live observation;
-    // local `seen` wins only when timestamps tie. The selected observation
-    // supplies location and capabilities together.
-    let fleet = placement_fleet(now, &coord.inner.seen.read(), &polls);
+impl Coordinator {
+    pub(in crate::coordinator) fn assignments_for(
+        &self,
+        caller: &str,
+        now: i64,
+        polls: &[storage::AgentPollRow],
+        embedded_poll: bool,
+    ) -> AgentChecksResponse {
+        // A fresh union across the cluster, so a remote agent keeps its place
+        // when it fails over. This process is authoritative for its embedded id:
+        // neither results from a previous boot nor lagging peer polls can revive it.
+        let mut fleet = placement_fleet(now, &self.inner.seen.read(), polls);
+        if let Some(embedded) = self.inner.embedded.get() {
+            fleet.retain(|agent| agent.agent_id != embedded.id);
+            if embedded_poll || embedded.contact(now).0.is_reporting() {
+                fleet.push(embedded.placement());
+            }
+        }
+        let checks = self.inner.check_catalogue.read().clone();
 
-    let mine: Vec<crate::config::CheckConfig> = checks
-        .into_iter()
-        .filter(|c| c.enabled && c.kind.is_agent_probed())
-        .filter(|c| {
-            // Placement runs against the agents that can actually run *this*
-            // kind, not the whole fleet. An agent too old for a kind would
-            // otherwise be handed the check, drop it on parse, and leave it
-            // covered on paper and unprobed in fact — the same silence this
-            // negotiation exists to end. Excluding it here lets the next
-            // eligible agent take the work instead.
-            let capable = fleet_for(&fleet, c.kind);
-            crate::placement::assign(c.id, &c.placement, &c.agents, &capable)
-                .iter()
-                .any(|id| id == caller)
-        })
-        .collect();
-    let failing = coord
-        .inner
-        .tracker
-        .lock()
-        .failing(caller, mine.iter().map(|c| c.id));
-    let (checks, config_errors) = resolve_checks_for_agent(&mine, |name| std::env::var(name).ok());
-    Json(AgentChecksResponse {
-        checks,
-        config_errors,
-        failing,
-    })
-    .into_response()
+        let mine: Vec<crate::config::CheckConfig> = checks
+            .into_iter()
+            .filter(|c| c.enabled && c.kind.is_agent_probed())
+            .filter(|c| {
+                // Placement runs against the agents that can actually run *this*
+                // kind, not the whole fleet. An agent too old for a kind would
+                // otherwise be handed the check, drop it on parse, and leave it
+                // covered on paper and unprobed in fact — the same silence this
+                // negotiation exists to end. Excluding it here lets the next
+                // eligible agent take the work instead.
+                let capable = fleet_for(&fleet, c.kind);
+                crate::placement::assign(c.id, &c.placement, &c.agents, &capable)
+                    .iter()
+                    .any(|id| id == caller)
+            })
+            .collect();
+        let failing = self
+            .inner
+            .tracker
+            .lock()
+            .failing(caller, mine.iter().map(|c| c.id));
+        let (checks, config_errors) =
+            resolve_checks_for_agent(&mine, |name| std::env::var(name).ok());
+        AgentChecksResponse {
+            checks,
+            config_errors,
+            failing,
+        }
+    }
 }
 
 /// Who is asking for a check list.

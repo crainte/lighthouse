@@ -37,6 +37,20 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe('Fleet overview', () => {
+  it('distinguishes failed embedded assignment contact from reporting', async () => {
+    mocks.fetchCluster.mockResolvedValue({ mode: 'coordinator', self: member('local'), members: [], now });
+    mocks.fetchAgents.mockResolvedValue({
+      agents: [{ ...agent('local-prober', 'local', 'desk'), embedded_contact: 'failed', status: 'down', last_seen: null }],
+      unavailable_regions: [],
+    });
+    render(FleetOverview, { props: { mode: 'overview', onNavigate: vi.fn() } });
+    const region = await screen.findByRole('region', { name: 'Region local' });
+    expect(region).toHaveTextContent('Embedded');
+    expect(region).toHaveTextContent('Assignment refresh failed');
+    expect(region).toHaveTextContent('No successful contact yet');
+    expect(region).toHaveTextContent('0/1 reporting');
+  });
+
   it('shows real global peer membership, grouped agents and explicit connectivity', async () => {
     mocks.fetchCluster.mockResolvedValue({
       mode: 'global',

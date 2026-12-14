@@ -100,6 +100,12 @@ Open <http://localhost:9000> (override with `LIGHTHOUSE_PORT`). This runs a
 single standalone node. Without `LIGHTHOUSE_ADMIN_PASSWORD` the check editor is
 disabled rather than left open.
 
+The embedded checker fetches assignments and submits results in-process, so it
+doesn't need an agent credential. Optional remote agents still need minted or
+provisioned credentials and must use an agent ID distinct from the embedded one.
+For a regional peer cluster, use `coordinator` and credentialed `agent` modes
+instead of `standalone`.
+
 ### From source
 
 Lightkeeper is embedded into the binary, so build the frontend first:

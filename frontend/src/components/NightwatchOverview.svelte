@@ -4,6 +4,7 @@
   import type { Agent, Alert, Check, FleetRow, Incident, IncidentGroup, MaintenanceNotice, UptimeResponse } from '../lib/api';
   import { fetchCluster, fetchRegionTree, type NodeMode, type RegionTreeResponse } from '../lib/admin';
   import { barColor, failureReason, formatDuration, formatLatency, formatRelativeTime, formatUptime } from '../lib/format';
+  import { agentContactLabel, agentLastSeen } from '../lib/agentContact';
   import { regionFlag } from '../lib/regionFlag';
   import LighthouseHero from './LighthouseHero.svelte';
   import type { SeasonalPreferences } from '../lib/seasonalAtmosphere';
@@ -181,14 +182,11 @@
         const row = fleetRegions.find((candidate) => candidate.name === name);
         const agentsTotal = regionAgents && regionAgents.length ? regionAgents.length : (row?.total ?? null);
         const agentsLive = regionAgents && regionAgents.length ? regionAgents.filter((agent) => agent.status === 'up').length : (row?.healthy ?? null);
-        const freshness =
-          value.staleness !== null
-            ? `Last report · ${formatRelativeTime(Date.now() - value.staleness)}`
-            : row
-              ? row.status === 'down'
-                ? 'Not reporting'
-                : 'Reporting'
-              : 'Reporting status unknown';
+        const freshness = agentsLive !== null
+          ? agentsLive > 0 ? 'Reporting' : 'Not reporting'
+          : value.staleness !== null
+            ? `Last observation · ${formatRelativeTime(Date.now() - value.staleness)}`
+            : 'Reporting status unknown';
         return {
           name,
           location: value.zones.size ? `${value.zones.size} ${value.zones.size === 1 ? 'zone' : 'zones'}` : nodeMode === 'global' ? 'Regional coordinator' : 'Region',
@@ -199,7 +197,7 @@
           agentsLive,
           agentsTotal,
           freshness,
-          reporting: (agentsLive ?? 0) > 0 || row?.status === 'up' || row?.status === 'degraded',
+          reporting: (agentsLive ?? 0) > 0,
         };
       })
       .sort((a, b) => {
@@ -249,9 +247,9 @@
         key: 'agents:stale',
         icon: 'agents',
         tone: 'warn',
-        title: single ? 'One agent stopped reporting' : `${staleAgents.length} agents stopped reporting`,
+        title: single ? (single.last_seen === null ? 'One agent is not reporting' : 'One agent stopped reporting') : `${staleAgents.length} agents are not reporting`,
         mono: staleAgents.slice(0, 3).map((agent) => agent.agent_id).join(', '),
-        body: single ? `Last seen at ${timeFmt.format(single.last_seen)} · ${formatRelativeTime(single.last_seen)}` : 'Their assigned checks may stop producing results.',
+        body: single ? `${agentContactLabel(single)} · ${agentLastSeen(single)}` : 'Their assigned checks may stop producing results.',
         action: single ? 'Inspect agent →' : 'Inspect agents →',
         run: () => onPanel('agents'),
       });
@@ -661,7 +659,7 @@
             <div class="fleet-segments" aria-hidden="true">{#each Array.from({ length: count }, (_, index) => index) as index (index)}<span class:stale={index >= online}></span>{/each}</div>
           {/if}
           <p class="fleet-note">
-            {#if agentsFetchFailed}Agent data refresh failed. {liveAgents ? 'Showing last known data; current connectivity is unknown.' : 'Current connectivity is unknown.'}{:else if !liveAgents}{connectivityError ? 'Agent connectivity could not be loaded.' : 'Checking agent connectivity…'}{:else if !liveAgents.length}No agents have reported yet.{:else if staleAgents.length}{staleAgents.length} stale · {staleAgents.slice(0, 2).map((agent) => agent.agent_id).join(', ')}{staleAgents.length > 2 ? '…' : ''}{:else}All agents are reporting.{/if}
+            {#if agentsFetchFailed}Agent data refresh failed. {liveAgents ? 'Showing last known data; current connectivity is unknown.' : 'Current connectivity is unknown.'}{:else if !liveAgents}{connectivityError ? 'Agent connectivity could not be loaded.' : 'Checking agent connectivity…'}{:else if !liveAgents.length}No agents have reported yet.{:else if staleAgents.length}{staleAgents.length} not reporting · {staleAgents.slice(0, 2).map((agent) => agent.agent_id).join(', ')}{staleAgents.length > 2 ? '…' : ''}{:else}All agents are reporting.{/if}
           </p>
           <div class="fleet-divider"></div>
           <div class="fleet-line">

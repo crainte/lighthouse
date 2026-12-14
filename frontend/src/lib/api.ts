@@ -56,7 +56,8 @@ export interface Agent {
    *  own config names neither. */
   zone: string;
   region: string;
-  last_seen: number;
+  last_seen: number | null;
+  embedded_contact?: 'pending' | 'reporting' | 'failed' | 'stale';
   checks_reporting: number;
   results_24h: number;
   status: ProbeStatus;

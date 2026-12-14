@@ -58,9 +58,6 @@ enum Health {
     Up,
 }
 
-/// How long an agent may be silent before it reads as DOWN. With no registry,
-/// silence is the only failure signal there is.
-pub(super) const AGENT_STALE_AFTER_MS: i64 = 5 * 60 * 1000;
 /// How long before a silent agent is treated as retired: still in the store,
 /// still owning its history, but out of the way. Deliberately generous — an
 /// agent down for an afternoon is an incident, not a decommission.
@@ -68,12 +65,8 @@ pub(super) const AGENT_RETIRED_AFTER_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// How long a *poll* may be missed before an agent stops counting toward
 /// placement, derived from the cadence the agent declared.
 ///
-/// Deliberately much tighter than `AGENT_STALE_AFTER_MS`, because the two
-/// measure different clocks. Reporting cadence is the check's — a five-minute
-/// cron check produces a result every five minutes, so judging a prober by its
-/// results needs a generous window. Polling cadence is the agent's own, and it
-/// asks for work every `poll_secs`, so missing several polls already means
-/// gone.
+/// Polling cadence is the agent's own, independent of how often its checks
+/// produce results. Missing several assignment polls means it is unreachable.
 ///
 /// Derived rather than fixed because a constant silently assumes one cadence:
 /// 90s reads an agent on `poll_secs = 120` as unreachable while it is polling
@@ -141,12 +134,24 @@ fn row_status(healthy: u32, total: u32, cfg: &crate::config::AgentsDisplay) -> H
 ///
 /// Pure so the composition and the thresholds can be tested without a server;
 /// `fleet_health` is the reads that feed it.
-pub(super) fn fleet_rows(
+#[cfg(test)]
+fn fleet_rows(
     now: i64,
     seen: &std::collections::HashMap<String, SeenAgent>,
     polls: &[storage::AgentPollRow],
     reported: &[storage::AgentRow],
     cfg: &crate::config::AgentsDisplay,
+) -> Vec<FleetRowDto> {
+    fleet_rows_with_embedded(now, seen, polls, reported, cfg, None)
+}
+
+pub(super) fn fleet_rows_with_embedded(
+    now: i64,
+    seen: &std::collections::HashMap<String, SeenAgent>,
+    polls: &[storage::AgentPollRow],
+    reported: &[storage::AgentRow],
+    cfg: &crate::config::AgentsDisplay,
+    embedded: Option<&super::embedded::EmbeddedAgent>,
 ) -> Vec<FleetRowDto> {
     use crate::config::{AgentsMode, FleetEntry};
     let mut fleet: std::collections::HashMap<&str, (&str, Health)> =
@@ -179,6 +184,14 @@ pub(super) fn fleet_rows(
             .entry(&r.agent_id)
             .and_modify(|e| e.1 = e.1.max(health))
             .or_insert((&r.region, health));
+    }
+    if let Some(agent) = embedded {
+        let health = if agent.contact(now).0.is_reporting() {
+            Health::Up
+        } else {
+            Health::Degraded
+        };
+        fleet.insert(&agent.id, (&agent.region, health));
     }
 
     /// One agent's own row. Its three-state health is shown directly rather
