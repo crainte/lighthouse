@@ -8,6 +8,7 @@
   import RegionsAdmin from './RegionsAdmin.svelte';
   import { classifyLink } from '../lib/clusterGraph';
   import { formatRelativeTime } from '../lib/format';
+  import { agentContactLabel, agentLastSeen } from '../lib/agentContact';
   import { formatAbsolute } from '../lib/incident';
 
   let { onexpired }: { onexpired?: () => void } = $props();
@@ -304,7 +305,7 @@
                               onclick={() => selectAgent(a.agent_id)}
                             >
                               <span class="node-dot" class:green={a.status === 'up'} class:amber={a.status !== 'up'}></span>
-                              <span class="agent-copy"><strong>{a.agent_id}</strong><small>{a.status === 'up' ? 'Reporting' : 'Silent'}</small></span>
+                              <span class="agent-copy"><strong>{a.agent_id}</strong><small>{a.embedded_contact ? 'Embedded · ' : ''}{agentContactLabel(a)}</small></span>
                             </button>
                           {/each}
                         </div>
@@ -333,7 +334,7 @@
     <aside class="node-inspector" aria-label="Selected topology details" aria-live="polite">
       {#if agentSelection}
         <span class="topology-tier">Selected agent</span><h3>{agentSelection.agent_id}</h3>
-        <dl><div><dt>Connectivity</dt><dd><span class="opill {agentSelection.status === 'up' ? 'green' : 'amber'}">{agentSelection.status === 'up' ? 'reporting' : 'silent'}</span></dd></div><div><dt>Location</dt><dd>{agentSelection.region} / {agentSelection.zone}</dd></div><div><dt>Last seen</dt><dd>{formatRelativeTime(agentSelection.last_seen)}</dd></div><div><dt>Checks reporting</dt><dd>{agentSelection.checks_reporting}</dd></div><div><dt>Reported build</dt><dd>{agentSelection.version ?? 'Not reported'}</dd></div><div><dt>Polls coordinator</dt><dd>{agentSelection.coordinator ?? 'Not reported'}</dd></div></dl>
+        <dl><div><dt>Connectivity</dt><dd><span class="opill {agentSelection.status === 'up' ? 'green' : 'amber'}">{agentContactLabel(agentSelection)}</span></dd></div><div><dt>Location</dt><dd>{agentSelection.region} / {agentSelection.zone}</dd></div><div><dt>Last seen</dt><dd>{agentLastSeen(agentSelection)}</dd></div><div><dt>Checks reporting</dt><dd>{agentSelection.checks_reporting}</dd></div><div><dt>Reported build</dt><dd>{agentSelection.version ?? 'Not reported'}</dd></div><div><dt>Polls coordinator</dt><dd>{agentSelection.coordinator ?? 'Not reported'}</dd></div></dl>
       {:else if selected}
         <span class="topology-tier">{selected.node_id === cluster.self.node_id ? 'Current node' : isRegion(selected) ? 'Selected region' : 'Selected coordinator'}</span><h3>{selected.node_id}</h3>
         <dl><div><dt>Membership state</dt><dd><span class="opill {tone(selected.state)}">{selected.state}</span></dd></div><div><dt>Endpoint</dt><dd>{selected.url || 'Not reported'}</dd></div><div><dt>Last observed</dt><dd title={formatAbsolute(selected.last_seen)}>{formatRelativeTime(selected.last_seen, cluster.now)}</dd></div><div><dt>Build</dt><dd>{reportedBuild(selected.build) ?? 'Not reported'}</dd></div>{#if selected.ready !== undefined && selected.ready !== null}<div><dt>Sync</dt><dd><span class="opill {selected.ready ? 'green' : 'amber'}">{selected.ready ? 'in sync' : selected.node_id === cluster.self.node_id && cluster.global_sync ? 'waiting on ' + (['membership', 'config', 'state'] as const).filter((k) => !cluster!.global_sync![k]).join(', ') : 'syncing'}</span></dd></div>{/if}

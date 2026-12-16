@@ -3,7 +3,7 @@
   import type { Agent } from '../lib/api';
   import { fetchAgents, UNKNOWN_LOCATION } from '../lib/api';
   import { AdminError, fetchCluster, type ClusterResponse, type ClusterMember } from '../lib/admin';
-  import { formatRelativeTime } from '../lib/format';
+  import { agentContactLabel, agentLastSeen } from '../lib/agentContact';
   import { regionFlag } from '../lib/regionFlag';
   import type { FleetTab } from '../lib/router';
 
@@ -82,7 +82,7 @@
     });
   });
   const zonesCount = $derived(regions.reduce((total, region) => total + region.zones.length, 0));
-  const activity = $derived([...agents].sort((a,b) => b.last_seen - a.last_seen).slice(0, showAllActivity ? 15 : 5));
+  const activity = $derived(agents.filter((a) => a.last_seen !== null).sort((a,b) => (b.last_seen ?? 0) - (a.last_seen ?? 0)).slice(0, showAllActivity ? 15 : 5));
 
   function toggle(key: string) {
     const next = new Set(collapsed);
@@ -187,8 +187,8 @@
                     {#each zone.agents as agent (agent.agent_id)}
                       <div class="fleet-agent">
                         <span class="live-dot" class:warn={!isReporting(agent)}></span>
-                        <span class="agent-name"><strong>{agent.agent_id}</strong><small>{agent.coordinator ? 'Polls ' + agent.coordinator : 'Coordinator not reported'}</small></span>
-                        <span class="agent-state" class:warning={!isReporting(agent)}>{agent.retired ? 'Retired' : isReporting(agent) ? 'Reporting' : 'Silent'} · {formatRelativeTime(agent.last_seen)}</span>
+                        <span class="agent-name"><strong>{agent.agent_id}</strong><small>{agent.embedded_contact ? 'Embedded' : agent.coordinator ? 'Polls ' + agent.coordinator : 'Coordinator not reported'}</small></span>
+                        <span class="agent-state" class:warning={!isReporting(agent)}>{agentContactLabel(agent)} · {agentLastSeen(agent)}</span>
                         <span class="agent-detail">Checks <strong>{agent.checks_reporting}</strong></span>
                         <span class="agent-detail">Poll RTT <strong>{agent.poll_rtt_ms === null ? '—' : agent.poll_rtt_ms + ' ms'}</strong></span>
                         <button class="agent-drill" title={'Inspect agent ' + agent.agent_id} aria-label={'Inspect agent ' + agent.agent_id} onclick={() => onFocusAgent ? onFocusAgent(agent.agent_id) : onNavigate('agents')}>›</button>
@@ -228,7 +228,7 @@
             <div class="activity-row">
               <span class="live-dot" class:warn={!isReporting(agent)}></span>
               <div><strong>{agent.agent_id}</strong><small>{label(agent.zone)}</small></div>
-              <time>{formatRelativeTime(agent.last_seen)}</time>
+              <time>{agentLastSeen(agent)}</time>
             </div>
           {:else}
             <p class="aside-foot">No agent reports yet.</p>

@@ -572,62 +572,85 @@ fn urlencode(s: &str) -> String {
 /// the next tick. Diffing would buy nothing and could silently keep a stale
 /// interval running.
 pub async fn sync_loop(cfg: AgentConfig, tx: mpsc::Sender<CheckResult>) {
-    let client = reqwest::Client::new();
-    // Identify ourselves so the coordinator can hand back only the checks this
-    // agent is assigned, rather than every check it knows about.
-    //
-    // Location is deliberately not sent. The coordinator reads it off this
-    // agent's credential, because placement acts on it and the party being
-    // placed should not get to choose.
-    //
-    // Cadence is sent because the coordinator sizes this agent's silence window
-    // from it. A fixed window on the coordinator assumes one cadence and reads
-    // a slow poller as gone.
-    // Base URL; `rtt_ms` for the *previous* poll is appended per request below.
-    // Reporting last poll's round-trip is what lets the coordinator show agent
-    // reachability without a synthetic self-check — the poll is already the
-    // heartbeat, this just times it.
-    //
-    // Capabilities are sent so the coordinator can place around this agent
-    // instead of at it. Dropping a check it cannot represent keeps this agent
-    // running, but the check still counts as covered and never gets probed;
-    // saying up front which kinds it can run is what lets the coordinator give
-    // the work to an agent that can, or report that nobody can.
-    //
-    // Rebuilt per tick rather than hoisted, because the coordinator in use can
-    // change under failover.
-    let query = format!(
-        "agent_id={}&poll_secs={}&kinds={}&version={}",
-        urlencode(&cfg.agent_id),
-        cfg.poll_secs.max(1),
-        urlencode(&probeable_kinds().join(",")),
-        urlencode(&crate::version::current().to_string()),
-    );
-    let token = cfg.resolved_token();
+    let source = AssignmentSource::Remote(RemoteAssignments::new(&cfg));
+    run_sync_loop(cfg, tx, source).await;
+}
 
-    let permits = Arc::new(Semaphore::new(cfg.max_in_flight_probes));
-    let memory = FailureMemory::default();
-    let mut current: Vec<CheckConfig> = Vec::new();
-    let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+pub(crate) async fn embedded_sync_loop(
+    cfg: AgentConfig,
+    tx: mpsc::Sender<CheckResult>,
+    coord: crate::coordinator::Coordinator,
+) {
+    run_sync_loop(cfg, tx, AssignmentSource::Embedded(coord)).await;
+}
 
-    // The first tick fires immediately: the coordinator owns the check list.
-    let mut poll = tokio::time::interval(std::time::Duration::from_secs(cfg.poll_secs.max(1)));
-    let mut last_rtt_ms: Option<u128> = None;
-    loop {
-        poll.tick().await;
+pub(crate) type Assignments = (Vec<CheckConfig>, HashMap<CheckId, u32>);
+
+enum AssignmentSource {
+    Remote(RemoteAssignments),
+    Embedded(crate::coordinator::Coordinator),
+}
+
+struct RemoteAssignments {
+    client: reqwest::Client,
+    query: String,
+    token: Option<String>,
+    last_rtt_ms: Option<u128>,
+}
+
+impl RemoteAssignments {
+    fn new(cfg: &AgentConfig) -> Self {
+        // Identify ourselves so the coordinator can hand back only the checks this
+        // agent is assigned, rather than every check it knows about.
+        //
+        // Location is deliberately not sent. The coordinator reads it off this
+        // agent's credential, because placement acts on it and the party being
+        // placed should not get to choose.
+        //
+        // Cadence is sent because the coordinator sizes this agent's silence window
+        // from it. A fixed window on the coordinator assumes one cadence and reads
+        // a slow poller as gone.
+        // Base URL; `rtt_ms` for the *previous* poll is appended per request below.
+        // Reporting last poll's round-trip is what lets the coordinator show agent
+        // reachability without a synthetic self-check — the poll is already the
+        // heartbeat, this just times it.
+        //
+        // Capabilities are sent so the coordinator can place around this agent
+        // instead of at it. Dropping a check it cannot represent keeps this agent
+        // running, but the check still counts as covered and never gets probed;
+        // saying up front which kinds it can run is what lets the coordinator give
+        // the work to an agent that can, or report that nobody can.
+        //
+        let query = format!(
+            "agent_id={}&poll_secs={}&kinds={}&version={}",
+            urlencode(&cfg.agent_id),
+            cfg.poll_secs.max(1),
+            urlencode(&probeable_kinds().join(",")),
+            urlencode(&crate::version::current().to_string()),
+        );
+        Self {
+            client: reqwest::Client::new(),
+            query,
+            token: cfg.resolved_token(),
+            last_rtt_ms: None,
+        }
+    }
+
+    async fn fetch(&mut self, cfg: &AgentConfig) -> Option<Assignments> {
         let coordinator = cfg.coordinator().to_string();
-        let url = match last_rtt_ms {
+        let query = &self.query;
+        let url = match self.last_rtt_ms {
             Some(rtt) => format!("{coordinator}/api/v1/agent/checks?{query}&rtt_ms={rtt}"),
             None => format!("{coordinator}/api/v1/agent/checks?{query}"),
         };
-        let mut req = client.get(&url);
-        if let Some(t) = &token {
+        let mut req = self.client.get(&url);
+        if let Some(t) = &self.token {
             req = req.bearer_auth(t);
         }
         let started = Instant::now();
         let sent = req.send().await;
-        last_rtt_ms = Some(started.elapsed().as_millis());
-        let (fetched, failing) = match sent {
+        self.last_rtt_ms = Some(started.elapsed().as_millis());
+        match sent {
             Ok(r) if r.status().is_success() => match r.json::<AgentChecksResponse>().await {
                 Ok(body) => {
                     let (usable, skipped) = usable_checks(body.checks);
@@ -640,24 +663,54 @@ pub async fn sync_loop(cfg: AgentConfig, tx: mpsc::Sender<CheckResult>) {
                             "skipping checks this agent is too old to run; upgrade it"
                         );
                     }
-                    (usable, body.failing)
+                    Some((usable, body.failing))
                 }
                 Err(e) => {
                     warn!(error = %e, "malformed check list from coordinator");
-                    continue;
+                    None
                 }
             },
             Ok(r) => {
                 warn!(status = %r.status(), "coordinator refused the check list");
-                continue;
+                None
             }
             // A coordinator that is down or unreachable must not stop the checks
             // already running: keep probing with the set we have.
             Err(e) => {
                 debug!(error = %e, coordinator = %coordinator, "could not refresh check list, keeping current set");
                 cfg.rotate_coordinator();
-                continue;
+                None
             }
+        }
+    }
+}
+
+async fn run_sync_loop(
+    cfg: AgentConfig,
+    tx: mpsc::Sender<CheckResult>,
+    mut source: AssignmentSource,
+) {
+    let permits = Arc::new(Semaphore::new(cfg.max_in_flight_probes));
+    let memory = FailureMemory::default();
+    let mut current: Vec<CheckConfig> = Vec::new();
+    let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+    // The first tick fires immediately: the coordinator owns the check list.
+    let mut poll = tokio::time::interval(std::time::Duration::from_secs(cfg.poll_secs.max(1)));
+    loop {
+        poll.tick().await;
+        let assignments = match &mut source {
+            AssignmentSource::Remote(remote) => remote.fetch(&cfg).await,
+            AssignmentSource::Embedded(coord) => match coord.embedded_assignments().await {
+                Ok(assignments) => Some(assignments),
+                Err(error) => {
+                    warn!(%error, "could not refresh embedded check list, keeping current set");
+                    None
+                }
+            },
+        };
+        let Some((fetched, failing)) = assignments else {
+            continue;
         };
 
         let hinted = adopt_failure_hints(&memory, failing);

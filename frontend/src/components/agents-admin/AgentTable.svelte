@@ -1,6 +1,6 @@
 <script lang="ts">
   import { UNKNOWN_LOCATION } from '../../lib/api';
-  import { formatRelativeTime } from '../../lib/format';
+  import { agentContactLabel, agentLastSeen, agentLastSeenTitle } from '../../lib/agentContact';
   import type { Row, SortKey } from './fleet';
   import { placeName } from './fleet';
 
@@ -71,9 +71,9 @@
       <article class="fleet-agent" class:retired={a.retired} class:grouped>
         <div class="agent-identity">
           <span class="agent-signal" class:reporting={a.status === 'up'}></span>
-          <div><strong class="agent-name">{a.agent_id}</strong><span class="agent-location">{placeName(a.region)} / {placeName(a.zone)}</span></div>
+          <div><strong class="agent-name">{a.agent_id}</strong><span class="agent-location">{a.embedded_contact ? 'Embedded · ' : ''}{placeName(a.region)} / {placeName(a.zone)}</span></div>
         </div>
-        <div class="agent-connectivity"><span class:reporting={a.status === 'up'}>{a.retired ? 'Retired' : a.status === 'up' ? 'Reporting' : 'Silent'}</span><span class="agent-caption" title={new Date(a.last_seen).toLocaleString()}>Seen {formatRelativeTime(a.last_seen)}</span></div>
+        <div class="agent-connectivity"><span class:reporting={a.status === 'up'}>{agentContactLabel(a)}</span><span class="agent-caption" title={agentLastSeenTitle(a)}>{a.last_seen === null ? '' : 'Seen '}{agentLastSeen(a)}</span></div>
         <dl class="agent-metrics">
           <div><dt>Poll RTT</dt><dd>{a.poll_rtt_ms == null ? '—' : `${a.poll_rtt_ms} ms`}</dd></div>
           <div><dt>Checks reporting</dt><dd>{a.checks_reporting}</dd></div>
@@ -90,7 +90,7 @@
         </details>
         {#if pending === a.agent_id}
           <div class="purge-confirm" role="alert">
-            <p>Permanently purge {a.agent_id} and every result it has recorded? This removes probe history, including {a.results_24h} results in the last 24 hours. {a.assigned_checks} checks explicitly reference this agent. This cannot be undone.</p>
+            <p>Permanently purge results recorded by {a.agent_id}? {a.embedded_contact ? 'The embedded agent will remain in inventory. ' : ''}This removes probe history, including {a.results_24h} results in the last 24 hours. {a.assigned_checks} checks explicitly reference this agent. This cannot be undone.</p>
             {#if purgeError}<p class="admin-error">{purgeError}</p>{/if}
             <div class="confirm-actions"><button class="btn danger" onclick={() => onConfirmPurge(a.agent_id)} disabled={purging}>{purging ? 'Purging…' : 'Purge agent and results'}</button><button class="btn" onclick={() => (pending = null)} disabled={purging}>Cancel</button></div>
           </div>

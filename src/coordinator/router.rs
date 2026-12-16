@@ -5,7 +5,7 @@ use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
-use fleet::{fleet_rows, FleetMemberDto, FleetRowDto};
+use fleet::{fleet_rows_with_embedded, FleetMemberDto, FleetRowDto};
 use routes::agents::{
     agent_checks_handler, agents_handler, ingest_handler, list_agent_credentials_handler,
     mint_agent_credential_handler, purge_agent_credential_handler, purge_agent_handler,
@@ -67,7 +67,14 @@ pub(in crate::coordinator) async fn fleet_health(
         .db(move |storage| Ok((storage.list_agents(now)?, storage.list_agent_polls()?)))
         .await
         .unwrap_or_default();
-    fleet_rows(now, &coord.inner.seen.read(), &polls, &reported, &cfg)
+    fleet_rows_with_embedded(
+        now,
+        &coord.inner.seen.read(),
+        &polls,
+        &reported,
+        &cfg,
+        coord.inner.embedded.get(),
+    )
 }
 
 /// Everyone the coordinator knows about, live pollers and past reporters alike,
@@ -98,6 +105,12 @@ pub(in crate::coordinator) async fn fleet_members(
     }
     for r in reported {
         members.entry(r.agent_id).or_insert((r.region, false));
+    }
+    if let Some(agent) = coord.inner.embedded.get() {
+        members.insert(
+            agent.id.clone(),
+            (agent.region.clone(), agent.contact(now).0.is_reporting()),
+        );
     }
     let mut fleet: Vec<FleetMemberDto> = members
         .into_iter()

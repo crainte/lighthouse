@@ -236,6 +236,12 @@ impl Coordinator {
                     note(&p.agent_id, now.saturating_sub(p.at) <= p.window_ms);
                 }
             }
+            if let Some(agent) = self.inner.embedded.get() {
+                merged.remove(&agent.id);
+                if agent.region == region {
+                    merged.insert(agent.id.clone(), agent.contact(now).0.is_reporting());
+                }
+            }
             let total = merged.len() as u32;
             let healthy = merged.values().filter(|h| **h).count() as u32;
             (healthy, total)

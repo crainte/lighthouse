@@ -128,10 +128,40 @@ impl Coordinator {
                 .or_default();
         }
 
-        let credential_topology = !topology.is_empty();
+        // Local configuration establishes the embedded location even when
+        // remote credentials are present. Otherwise minting the first remote
+        // credential drops every embedded observation in a different zone.
+        let embedded = self.inner.embedded.get();
+        // A standalone node always knows its legitimate topology, even if the
+        // last remote credential was revoked. Keep the legacy fallback only
+        // for coordinators that do not have an embedded agent.
+        let configured_topology = embedded.is_some() || !topology.is_empty();
+        let embedded_only_location = embedded.filter(|agent| {
+            !topology
+                .get(&agent.region)
+                .is_some_and(|zones| zones.contains_key(&agent.zone))
+        });
+        if let Some(agent) = embedded {
+            topology
+                .entry(agent.region.clone())
+                .or_default()
+                .entry(agent.zone.clone())
+                .or_default();
+        }
         let seen = self.inner.seen.read();
         for (agent_id, belief) in leaves {
-            if !credential_topology {
+            let local = embedded.filter(|agent| agent.id == agent_id);
+            if local.is_some_and(|agent| agent.region != belief.region || agent.zone != belief.zone)
+                || (local.is_none()
+                    && embedded_only_location.is_some_and(|agent| {
+                        agent.region == belief.region && agent.zone == belief.zone
+                    }))
+            {
+                // Adding a local location must not authorize old remote
+                // beliefs there, nor reuse an embedded id's old location.
+                continue;
+            }
+            if !configured_topology {
                 topology
                     .entry(belief.region.clone())
                     .or_default()
@@ -144,19 +174,31 @@ impl Coordinator {
             else {
                 continue;
             };
-            let (staleness_ms, live) = seen.get(&agent_id).map_or_else(
-                || {
-                    let age = now.saturating_sub(belief.last_check);
-                    (
-                        age,
-                        age <= unreachable_after_ms(self.inner.missed_polls, None),
-                    )
-                },
-                |agent| {
-                    let age = now.saturating_sub(agent.at.max(belief.last_check));
-                    (age, age <= agent.window_ms)
-                },
-            );
+            let (staleness_ms, live) = if let Some(agent) = local {
+                // An already scheduled check can still produce valid results
+                // after a failed refresh. Service health and contact differ.
+                let at = agent
+                    .contact(now)
+                    .1
+                    .unwrap_or_default()
+                    .max(belief.last_check);
+                let age = now.saturating_sub(at);
+                (age, age <= agent.window_ms)
+            } else {
+                seen.get(&agent_id).map_or_else(
+                    || {
+                        let age = now.saturating_sub(belief.last_check);
+                        (
+                            age,
+                            age <= unreachable_after_ms(self.inner.missed_polls, None),
+                        )
+                    },
+                    |agent| {
+                        let age = now.saturating_sub(agent.at.max(belief.last_check));
+                        (age, age <= agent.window_ms)
+                    },
+                )
+            };
             agents.insert(
                 agent_id.clone(),
                 RollupAgent {

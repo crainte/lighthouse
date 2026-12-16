@@ -23,8 +23,8 @@ pub struct Config {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentConfig {
-    /// Where to POST results and poll for work. Ignored in standalone (writes
-    /// in-process).
+    /// Where to POST results and poll for work. Ignored in standalone (both
+    /// go directly to the in-process coordinator).
     ///
     /// Accepts one URL or a list of them, so an existing
     /// `coordinator_url = "http://coordinator-a:8080"` keeps working unchanged.
@@ -75,8 +75,8 @@ pub struct AgentConfig {
     /// coordinator sync. Must be positive; no upper limit is imposed.
     #[serde(default = "default_max_in_flight_probes")]
     pub max_in_flight_probes: usize,
-    /// Shared secret presented to the coordinator, falling back to
-    /// `LIGHTHOUSE_AGENT_TOKEN`. Must match the coordinator's `agent_token`.
+    /// Minted agent credential, falling back to `LIGHTHOUSE_AGENT_TOKEN`.
+    /// Not needed or used by the in-process checker in standalone mode.
     #[serde(default)]
     pub token: Option<String>,
     /// Which entry of `coordinator_url` is currently believed reachable.

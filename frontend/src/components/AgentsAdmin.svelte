@@ -152,7 +152,7 @@
         d = rank(a) - rank(b);
         break;
       case 'seen':
-        d = a.last_seen - b.last_seen;
+        d = (a.last_seen ?? 0) - (b.last_seen ?? 0);
         break;
       case 'rtt':
         d = (a.poll_rtt_ms ?? Infinity) - (b.poll_rtt_ms ?? Infinity);
