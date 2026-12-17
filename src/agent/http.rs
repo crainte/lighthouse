@@ -1,4 +1,4 @@
-use super::Observation;
+use super::{ssl::tls_provider, Observation};
 use crate::config::CheckConfig;
 use anyhow::{Context, Result};
 
@@ -106,11 +106,16 @@ fn self_signed_http_client() -> Result<reqwest::Client> {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
     let verifier = SelfSignedVerifier {
-        trusted: rustls::client::WebPkiServerVerifier::builder(std::sync::Arc::new(roots))
-            .build()
-            .context("building TLS certificate verifier")?,
+        trusted: rustls::client::WebPkiServerVerifier::builder_with_provider(
+            std::sync::Arc::new(roots),
+            tls_provider(),
+        )
+        .build()
+        .context("building TLS certificate verifier")?,
     };
-    let tls = rustls::ClientConfig::builder()
+    let tls = rustls::ClientConfig::builder_with_provider(tls_provider())
+        .with_safe_default_protocol_versions()
+        .context("selecting default TLS protocol versions")?
         .dangerous()
         .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
         .with_no_client_auth();
@@ -204,17 +209,20 @@ fn verify_self_signed_leaf(
     }
     let mut roots = rustls::RootCertStore::empty();
     roots.add(end_entity.clone().into_owned())?;
-    let verifier = rustls::client::WebPkiServerVerifier::builder(std::sync::Arc::new(roots))
-        .build()
-        .map_err(|e| {
-            rustls::Error::General(format!("building self-signed certificate verifier: {e}"))
-        })?;
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        std::sync::Arc::new(roots),
+        tls_provider(),
+    )
+    .build()
+    .map_err(|e| {
+        rustls::Error::General(format!("building self-signed certificate verifier: {e}"))
+    })?;
     verifier.verify_server_cert(end_entity, &[], server_name, &[], now)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SelfSignedVerifier;
+    use super::{tls_provider, SelfSignedVerifier};
     use rustls::client::danger::ServerCertVerifier;
     use std::{
         fs,
@@ -264,9 +272,12 @@ mod tests {
 
     fn verifier_with_roots(roots: rustls::RootCertStore) -> SelfSignedVerifier {
         SelfSignedVerifier {
-            trusted: rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-                .build()
-                .unwrap(),
+            trusted: rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots),
+                tls_provider(),
+            )
+            .build()
+            .unwrap(),
         }
     }
 

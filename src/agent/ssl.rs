@@ -1,6 +1,16 @@
 use super::Observation;
 use crate::config::CheckConfig;
 use chrono::Utc;
+use rustls::crypto::CryptoProvider;
+use std::sync::{Arc, LazyLock};
+
+pub(super) fn tls_provider() -> Arc<CryptoProvider> {
+    // Keep the ring provider selected by Lighthouse's rustls features.
+    #[allow(deprecated)] // rustls deprecates ring for lack of post-quantum support.
+    static PROVIDER: LazyLock<Arc<CryptoProvider>> =
+        LazyLock::new(|| Arc::new(rustls::crypto::ring::default_provider()));
+    PROVIDER.clone()
+}
 
 /// Captures the leaf certificate during the handshake instead of validating it.
 ///
@@ -58,16 +68,8 @@ impl rustls::client::danger::ServerCertVerifier for CertCapture {
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         // These are the schemes we advertise, not ones we check: this verifier
         // accepts every certificate so it can read an expiry that is already
-        // invalid. Asking the ring provider keeps the list identical to what
-        // the rest of the process negotiates.
-        //
-        // rustls 0.23.48 deprecated the provider constructor because *ring*
-        // has no post-quantum key exchange; rustls' own crate-feature fallback
-        // suppresses the same warning, and there is no public accessor for the
-        // algorithm list. Revisit when we move to aws-lc-rs.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        provider
+        // invalid. Use the same provider as the TLS client configuration.
+        tls_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -98,7 +100,9 @@ pub(super) async fn probe_ssl(check: &CheckConfig, target: &str) -> Observation 
         };
 
     let verifier = std::sync::Arc::new(CertCapture::default());
-    let mut cfg = rustls::ClientConfig::builder()
+    let mut cfg = rustls::ClientConfig::builder_with_provider(tls_provider())
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(verifier.clone())
         .with_no_client_auth();
