@@ -111,7 +111,10 @@ test.describe('touch', () => {
     const tip = page.locator('.bar-tooltip');
     await expect(tip).toContainText('Lift to open');
     for (const i of [60, 40, 25, 20]) await touch(page, 'touchMove', xOf(i), y + 6);
-    await expect(tip).toContainText('Sep 20, 2026');
+    const selectedDate = await page.evaluate((start) => new Intl.DateTimeFormat(undefined, {
+      month: 'short', day: 'numeric', year: 'numeric',
+    }).format(new Date(start)), ninety[20].start);
+    await expect(tip.locator('.tt-date')).toHaveText(selectedDate);
     await expect(tip).toContainText('5/10 checks passed');
     // The tooltip sits above the strip, clear of the finger.
     expect((await tip.boundingBox()).y + (await tip.boundingBox()).height).toBeLessThan(box.y + 4);
