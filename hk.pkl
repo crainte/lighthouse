@@ -34,7 +34,8 @@ local linters = new Mapping<String, Step> {
   }
   ["svelte-check"] {
     glob = frontend
-    check = "cd frontend && npx svelte-check --threshold error"
+    // Use the checker and compiler installed by Bun's frozen lockfile.
+    check = "cd frontend && bun run svelte-check --threshold error"
   }
   ["vitest"] {
     glob = frontend
